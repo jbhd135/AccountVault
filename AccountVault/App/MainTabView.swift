@@ -1,0 +1,68 @@
+import SwiftUI
+
+enum MainTab: Int, Hashable {
+    case vault = 0
+    case family = 1
+    case totp = 2
+    case smartImport = 3
+    case sync = 4
+}
+
+struct MainTabView: View {
+    @EnvironmentObject private var store: VaultStore
+    @State private var selectedTab: MainTab = .vault
+    @State private var preferredImportMode: ImportTabMode = .standard
+
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            TabView(selection: $selectedTab) {
+                VaultListView(onJumpToImport: {
+                    preferredImportMode = .standard
+                    selectedTab = .smartImport
+                })
+                .tabItem {
+                    Label("账号库", systemImage: "tray.full.fill")
+                }
+                .tag(MainTab.vault)
+
+                FamilyListView(onJumpToFamilyImport: {
+                    preferredImportMode = .family
+                    selectedTab = .smartImport
+                })
+                .tabItem {
+                    Label("家庭组", systemImage: "person.3.fill")
+                }
+                .badge(store.urgentFamilyGroupCount)
+                .tag(MainTab.family)
+
+                TOTPListView()
+                .tabItem {
+                    Label("2FA 码", systemImage: "checkmark.shield.fill")
+                }
+                .tag(MainTab.totp)
+
+                SmartImportView(
+                    importMode: $preferredImportMode,
+                    onImportedAccounts: { selectedTab = .vault },
+                    onImportedFamilies: { selectedTab = .family }
+                )
+                .tabItem {
+                    Label("导入", systemImage: "square.and.arrow.down.fill")
+                }
+                .tag(MainTab.smartImport)
+
+                SyncSettingsView()
+                .tabItem {
+                    Label("网盘", systemImage: "icloud.fill")
+                }
+                .tag(MainTab.sync)
+            }
+
+            if let toast = store.toastMessage {
+                ToastBannerView(message: toast)
+                    .padding(.bottom, 64)
+                    .allowsHitTesting(false)
+            }
+        }
+    }
+}

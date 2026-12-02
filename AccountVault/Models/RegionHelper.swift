@@ -1,0 +1,252 @@
+import Foundation
+
+struct RegionEntry {
+    let keys: [String]
+    let name: String
+    let flag: String
+}
+
+enum RegionHelper {
+    static let allRegions: [RegionEntry] = [
+        RegionEntry(keys: ["土耳其", "土区", "turkey", "tr"], name: "土耳其", flag: "🇹🇷"),
+        RegionEntry(keys: ["美国", "美区", "usa", "us", "united states"], name: "美国", flag: "🇺🇸"),
+        RegionEntry(keys: ["日本", "日区", "japan", "jp"], name: "日本", flag: "🇯🇵"),
+        RegionEntry(keys: ["香港", "港区", "hong kong", "hk"], name: "香港", flag: "🇭🇰"),
+        RegionEntry(keys: ["台湾", "台区", "taiwan", "tw"], name: "台湾", flag: "🇹🇼"),
+        RegionEntry(keys: ["中国", "国区", "大陆", "china", "cn"], name: "中国", flag: "🇨🇳"),
+        RegionEntry(keys: ["英国", "英区", "uk", "gb", "united kingdom"], name: "英国", flag: "🇬🇧"),
+        RegionEntry(keys: ["新加坡", "新区", "singapore", "sg"], name: "新加坡", flag: "🇸🇬"),
+        RegionEntry(keys: ["尼日利亚", "尼区", "nigeria", "ng"], name: "尼日利亚", flag: "🇳🇬"),
+        RegionEntry(keys: ["印度", "印区", "india", "in"], name: "印度", flag: "🇮🇳"),
+        RegionEntry(keys: ["加拿大", "加区", "canada", "ca"], name: "加拿大", flag: "🇨🇦"),
+        RegionEntry(keys: ["澳大利亚", "澳洲", "澳区", "australia", "au"], name: "澳大利亚", flag: "🇦🇺"),
+        RegionEntry(keys: ["韩国", "韩区", "korea", "kr"], name: "韩国", flag: "🇰🇷"),
+        RegionEntry(keys: ["德国", "德区", "germany", "de"], name: "德国", flag: "🇩🇪"),
+        RegionEntry(keys: ["法国", "法区", "france", "fr"], name: "法国", flag: "🇫🇷"),
+        RegionEntry(keys: ["马来西亚", "马区", "malaysia", "my"], name: "马来西亚", flag: "🇲🇾"),
+        RegionEntry(keys: ["巴西", "巴区", "brazil", "br"], name: "巴西", flag: "🇧🇷"),
+        RegionEntry(keys: ["阿根廷", "阿区", "argentina", "ar"], name: "阿根廷", flag: "🇦🇷"),
+        RegionEntry(keys: ["越南", "越区", "vietnam", "vn"], name: "越南", flag: "🇻🇳"),
+        RegionEntry(keys: ["菲律宾", "菲区", "philippines", "ph"], name: "菲律宾", flag: "🇵🇭"),
+        RegionEntry(keys: ["泰国", "泰区", "thailand", "th"], name: "泰国", flag: "🇹🇭"),
+        RegionEntry(keys: ["印尼", "印度尼西亚", "indonesia", "id"], name: "印度尼西亚", flag: "🇮🇩")
+    ]
+
+    static func match(_ raw: String) -> (name: String, flag: String)? {
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return nil }
+        for entry in allRegions where entry.keys.contains(lower) {
+            return (entry.name, entry.flag)
+        }
+        return nil
+    }
+
+    static func flag(for region: String) -> String {
+        if let hit = match(region) {
+            return hit.flag
+        }
+        return region.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "" : "🌐"
+    }
+
+    static func emailProvider(for email: String) -> String {
+        let parts = email.split(separator: "@")
+        guard parts.count == 2 else { return "邮箱" }
+        let domain = parts[1].lowercased()
+        if domain.contains("gmail") { return "Gmail" }
+        if domain.contains("outlook") || domain.contains("hotmail") || domain.contains("live.com") { return "Outlook" }
+        if domain.contains("icloud") || domain.contains("me.com") { return "iCloud" }
+        if domain.contains("qq.com") { return "QQ" }
+        if domain.contains("163.com") || domain.contains("126.com") { return "网易" }
+        if domain.contains("proton") { return "Proton" }
+        if domain.contains("yahoo") { return "Yahoo" }
+        return String(domain.split(separator: ".").first ?? "邮箱").uppercased()
+    }
+}
+
+enum ExpiryStatus {
+    case expired
+    case soon
+    case ok
+    case none
+}
+
+struct ExpiryInfo {
+    let valid: Bool
+    let raw: String
+    let formatted: String
+    let daysLeft: Int?
+    let status: ExpiryStatus
+    let badgeText: String
+    let date: Date?
+}
+
+enum ExpiryDateHelper {
+    static func parse(_ raw: String, referenceDate: Date = Date()) -> ExpiryInfo {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else {
+            return ExpiryInfo(valid: false, raw: "", formatted: "", daysLeft: nil, status: .none, badgeText: "未设日期", date: nil)
+        }
+
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: referenceDate)
+        let currentYear = calendar.component(.year, from: today)
+
+        var y: Int?
+        var m: Int?
+        var d: Int?
+
+        if s.count == 8, s.allSatisfy({ $0.isNumber }) {
+            y = Int(s.prefix(4))
+            m = Int(s.dropFirst(4).prefix(2))
+            d = Int(s.suffix(2))
+        } else if s.count == 4, s.allSatisfy({ $0.isNumber }) {
+            m = Int(s.prefix(2))
+            d = Int(s.suffix(2))
+        } else {
+            let separators = CharacterSet(charactersIn: "/-.年月日")
+            let comps = s.components(separatedBy: separators).filter { !$0.isEmpty }
+            if comps.count == 3, let yy = Int(comps[0]), let mm = Int(comps[1]), let dd = Int(comps[2]), yy > 1900 {
+                y = yy; m = mm; d = dd
+            } else if comps.count == 2, let mm = Int(comps[0]), let dd = Int(comps[1]) {
+                m = mm; d = dd
+            }
+        }
+
+        guard let month = m, let day = d, (1...12).contains(month), (1...31).contains(day) else {
+            return ExpiryInfo(valid: false, raw: s, formatted: s, daysLeft: nil, status: .none, badgeText: s, date: nil)
+        }
+
+        var year = y ?? currentYear
+        if y == nil {
+            if let cand = calendar.date(from: DateComponents(year: year, month: month, day: day)) {
+                let diff = calendar.dateComponents([.day], from: today, to: cand).day ?? 0
+                if diff < -60 {
+                    year += 1
+                }
+            }
+        }
+
+        guard let target = calendar.date(from: DateComponents(year: year, month: month, day: day)) else {
+            return ExpiryInfo(valid: false, raw: s, formatted: s, daysLeft: nil, status: .none, badgeText: s, date: nil)
+        }
+
+        let daysLeft = calendar.dateComponents([.day], from: today, to: target).day ?? 0
+        let mmStr = String(format: "%02d", month)
+        let ddStr = String(format: "%02d", day)
+        let formatted = (year == currentYear) ? "\(mmStr)/\(ddStr)" : "\(year)/\(mmStr)/\(ddStr)"
+
+        let status: ExpiryStatus
+        let badgeText: String
+        if daysLeft < 0 {
+            status = .expired
+            badgeText = "\(formatted) · 过期\(-daysLeft)天"
+        } else if daysLeft == 0 {
+            status = .expired
+            badgeText = "\(formatted) · 今天到期"
+        } else if daysLeft <= 7 {
+            status = .soon
+            badgeText = "\(formatted) · 剩\(daysLeft)天"
+        } else {
+            status = .ok
+            badgeText = "\(formatted) · 剩\(daysLeft)天"
+        }
+
+        return ExpiryInfo(valid: true, raw: s, formatted: formatted, daysLeft: daysLeft, status: status, badgeText: badgeText, date: target)
+    }
+
+    static func renew(_ raw: String, addingMonths months: Int, referenceDate: Date = Date()) -> String {
+        let info = parse(raw, referenceDate: referenceDate)
+        let calendar = Calendar.current
+        let baseDate = info.date ?? calendar.startOfDay(for: referenceDate)
+        let nextDate = calendar.date(byAdding: .month, value: months, to: baseDate) ?? baseDate
+        let y = calendar.component(.year, from: nextDate)
+        let m = calendar.component(.month, from: nextDate)
+        let d = calendar.component(.day, from: nextDate)
+        let curYear = calendar.component(.year, from: referenceDate)
+        if y == curYear {
+            return String(format: "%02d%02d", m, d)
+        } else {
+            return String(format: "%04d%02d%02d", y, m, d)
+        }
+    }
+}
+
+enum Cooldown72hState: Equatable {
+    case idle
+    case counting
+    case ready
+}
+
+struct Cooldown72hInfo {
+    let state: Cooldown72hState
+    let remainingSeconds: Int
+    let countdownText: String
+    let unlockTimeText: String
+}
+
+enum Cooldown72hHelper {
+    static let durationSeconds: TimeInterval = 72 * 3600
+
+    static func newTargetDate(from now: Date = Date()) -> Date {
+        now.addingTimeInterval(durationSeconds)
+    }
+
+    static func evaluate(endAt: Date?, now: Date = Date()) -> Cooldown72hInfo {
+        guard let endAt else {
+            return Cooldown72hInfo(state: .idle, remainingSeconds: 0, countdownText: "", unlockTimeText: "")
+        }
+
+        let comps = Calendar.current.dateComponents([.month, .day, .hour, .minute], from: endAt)
+        let unlockText = String(
+            format: "%02d/%02d %02d:%02d",
+            comps.month ?? 1,
+            comps.day ?? 1,
+            comps.hour ?? 0,
+            comps.minute ?? 0
+        )
+
+        let diff = Int(endAt.timeIntervalSince(now))
+        if diff <= 0 {
+            return Cooldown72hInfo(
+                state: .ready,
+                remainingSeconds: 0,
+                countdownText: "00:00:00",
+                unlockTimeText: unlockText
+            )
+        }
+
+        let hours = diff / 3600
+        let mins = (diff % 3600) / 60
+        let secs = diff % 60
+        let formatted = String(format: "%02d:%02d:%02d", hours, mins, secs)
+        return Cooldown72hInfo(
+            state: .counting,
+            remainingSeconds: diff,
+            countdownText: formatted,
+            unlockTimeText: unlockText
+        )
+    }
+
+    static func formatStorageDate(_ date: Date?) -> String {
+        guard let date else { return "" }
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return df.string(from: date)
+    }
+
+    static func parseStorageDate(_ raw: String) -> Date? {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return nil }
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        for fmt in ["yyyy-MM-dd HH:mm:ss", "yyyy/MM/dd HH:mm:ss", "yyyy-MM-dd HH:mm", "yyyy/MM/dd HH:mm"] {
+            df.dateFormat = fmt
+            if let d = df.date(from: s) {
+                return d
+            }
+        }
+        return nil
+    }
+}
+

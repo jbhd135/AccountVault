@@ -1,0 +1,366 @@
+import SwiftUI
+
+struct AccountDetailSheet: View {
+    @EnvironmentObject private var store: VaultStore
+    @Environment(\.dismiss) private var dismiss
+
+    let recordID: UUID
+    let onEdit: (AccountRecord) -> Void
+
+    private var record: AccountRecord? {
+        store.records.first { $0.id == recordID }
+    }
+
+    private func masked(_ s: String) -> String {
+        guard !s.isEmpty else { return "—" }
+        return store.hideSecrets ? "••••••••" : s
+    }
+
+    var body: some View {
+        NavigationStack {
+            if let r = record {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        detailRow(title: "账号 / 邮箱", display: r.email, copyValue: r.email, copyLabel: "账号邮箱")
+                        detailRow(title: "登录密码", display: masked(r.password), copyValue: r.password, copyLabel: "密码")
+
+                        if r.type == .email && !r.effectiveRecoveryEmail.isEmpty {
+                            detailRow(title: "辅助 / 恢复邮箱", display: r.effectiveRecoveryEmail, copyValue: r.effectiveRecoveryEmail, copyLabel: "辅助邮箱")
+                        }
+
+                        // Live 2FA Card (Email accounts only — Apple ID never has 2FA)
+                        if r.type == .email && r.hasTOTP {
+                            TimelineView(.periodic(from: .now, by: 1.0)) { ctx in
+                                if let totp = TOTPGenerator.generate(secret: r.effectiveTOTPSecret, at: ctx.date) {
+                                    VStack(alignment: .leading, spacing: 8) {
+                                        Text("实时 2FA 动态验证码")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                        HStack {
+                                            VStack(alignment: .leading, spacing: 4) {
+                                                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                                    Text(totp.formatted)
+                                                        .font(.system(.title2, design: .monospaced).weight(.bold))
+                                                        .foregroundStyle(totp.remaining <= 5 ? Color.red : Color.accentColor)
+                                                        .monospacedDigit()
+                                                    Text("\(totp.remaining)s")
+                                                        .font(.caption.monospacedDigit())
+                                                        .foregroundStyle(.secondary)
+                                                }
+                                                Text(TOTPGenerator.formatGrouped(r.effectiveTOTPSecret))
+                                                    .font(.system(.caption2, design: .monospaced))
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                            Spacer()
+                                            VStack(spacing: 6) {
+                                                Button("复制6位码") {
+                                                    store.copyLiveTOTP(secret: r.effectiveTOTPSecret)
+                                                }
+                                                .buttonStyle(.borderedProminent)
+                                                .controlSize(.small)
+
+                                                Button("复制2fa链接") {
+                                                    store.copy(TOTPGenerator.build2faLiveURL(r.effectiveTOTPSecret), label: "2fa.live链接")
+                                                }
+                                                .buttonStyle(.bordered)
+                                                .controlSize(.small)
+                                            }
+                                        }
+                                    }
+                                    .padding(12)
+                                    .background(Color(.secondarySystemGroupedBackground))
+                                    .clipShape(RoundedRectangle(cornerRadius: 14))
+                                }
+                            }
+                        }
+
+                        // Apple ID 72h Purchase Limit Countdown
+                        if r.type == .appleID {
+                            AppleCooldown72hBar(
+                                endAt: r.cooldownEndAt,
+                                onStartOrReset: { store.startOrResetAccountCooldown72h(accountID: r.id) },
+                                onClear: { store.clearAccountCooldown72h(accountID: r.id) }
+                            )
+                        }
+
+                        // Apple ID Security Questions
+                        if r.type == .appleID && !r.securityQuestions.isEmpty {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("Apple ID 密保问题（点击单行复制）")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                ForEach(r.securityQuestions) { q in
+                                    detailRow(title: q.label, display: masked(q.answer), copyValue: q.answer, copyLabel: "密保(\(q.label))")
+                                }
+                            }
+                        }
+
+                        if r.type == .appleID && (!r.birthday.isEmpty || !r.region.isEmpty) {
+                            HStack(spacing: 10) {
+                                if !r.birthday.isEmpty {
+                                    detailRow(title: "出生日期", display: r.birthday, copyValue: r.birthday, copyLabel: "出生日期")
+                                }
+                                if !r.region.isEmpty {
+                                    detailRow(
+                                        title: "国家 / 地区",
+                                        display: "\(RegionHelper.flag(for: r.region)) \(r.region)",
+                                        copyValue: r.region,
+                                        copyLabel: "地区"
+                                    )
+                                }
+                            }
+                        }
+
+                        if !r.notes.isEmpty {
+                            detailRow(title: "备注", display: r.notes, copyValue: r.notes, copyLabel: "备注")
+                        }
+
+                        // Unified Copy Template Preview
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("统一复制模板预览")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Text(ClipboardHelper.formatStandardCopyText(for: r))
+                                .font(.system(.caption, design: .monospaced))
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .padding(12)
+                        .background(Color(.secondarySystemGroupedBackground))
+                        .clipShape(RoundedRectangle(cornerRadius: 14))
+
+                        HStack(spacing: 10) {
+                            Button {
+                                store.copy(ClipboardHelper.formatStandardCopyText(for: r), label: "统一排版文本")
+                            } label: {
+                                Text("复制原始排版文本")
+                                    .font(.subheadline.weight(.semibold))
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 10)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
+
+                            Button(role: .destructive) {
+                                store.deleteAccount(id: r.id)
+                                dismiss()
+                            } label: {
+                                Text("删除")
+                                    .font(.subheadline.weight(.medium))
+                                    .padding(.horizontal, 16)
+                                    .padding(.vertical, 10)
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(.red)
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                        }
+                    }
+                    .padding(16)
+                }
+                .background(Color(.systemGroupedBackground))
+                .navigationTitle(r.type == .appleID ? "\(RegionHelper.flag(for: r.region)) Apple ID" : RegionHelper.emailProvider(for: r.email))
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button("关闭") { dismiss() }
+                    }
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("编辑") { onEdit(r) }
+                    }
+                }
+            } else {
+                Text("记录已不存在")
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func detailRow(title: String, display: String, copyValue: String, copyLabel: String) -> some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Text(display.isEmpty ? "—" : display)
+                    .font(.system(.subheadline, design: .monospaced).weight(.medium))
+                    .foregroundStyle(.primary)
+            }
+            Spacer()
+            Button("复制") {
+                store.copy(copyValue, label: copyLabel)
+            }
+            .font(.caption.weight(.medium))
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
+        .padding(12)
+        .background(Color(.secondarySystemGroupedBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+    }
+}
+
+struct AccountEditSheet: View {
+    @EnvironmentObject private var store: VaultStore
+    @Environment(\.dismiss) private var dismiss
+
+    let existing: AccountRecord?
+
+    @State private var type: AccountType
+    @State private var status: AccountStatus
+    @State private var email: String
+    @State private var password: String
+    @State private var recoveryEmail: String
+    @State private var totpSecret: String
+    @State private var birthday: String
+    @State private var region: String
+    @State private var qLabel1: String
+    @State private var qAns1: String
+    @State private var qLabel2: String
+    @State private var qAns2: String
+    @State private var qLabel3: String
+    @State private var qAns3: String
+    @State private var notes: String
+    @State private var pinned: Bool
+
+    init(existing: AccountRecord?) {
+        self.existing = existing
+        let rec = existing ?? AccountRecord(type: .email, email: "", password: "")
+        _type = State(initialValue: rec.type)
+        _status = State(initialValue: rec.status)
+        _email = State(initialValue: rec.email)
+        _password = State(initialValue: rec.password)
+        _recoveryEmail = State(initialValue: rec.effectiveRecoveryEmail)
+        _totpSecret = State(initialValue: rec.hasTOTP ? TOTPGenerator.formatGrouped(rec.effectiveTOTPSecret) : "")
+        _birthday = State(initialValue: rec.birthday)
+        _region = State(initialValue: rec.region)
+        let q1 = rec.securityQuestions.indices.contains(0) ? rec.securityQuestions[0] : SecurityQuestion(label: "朋友", answer: "")
+        let q2 = rec.securityQuestions.indices.contains(1) ? rec.securityQuestions[1] : SecurityQuestion(label: "工作", answer: "")
+        let q3 = rec.securityQuestions.indices.contains(2) ? rec.securityQuestions[2] : SecurityQuestion(label: "父母", answer: "")
+        _qLabel1 = State(initialValue: q1.label)
+        _qAns1 = State(initialValue: q1.answer)
+        _qLabel2 = State(initialValue: q2.label)
+        _qAns2 = State(initialValue: q2.answer)
+        _qLabel3 = State(initialValue: q3.label)
+        _qAns3 = State(initialValue: q3.answer)
+        _notes = State(initialValue: rec.notes)
+        _pinned = State(initialValue: rec.pinned)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("基本属性") {
+                    Picker("账号类型", selection: $type) {
+                        ForEach(AccountType.allCases) { t in
+                            Text(t.displayName).tag(t)
+                        }
+                    }
+                    Picker("状态", selection: $status) {
+                        ForEach(AccountStatus.allCases) { s in
+                            Text(s.rawValue).tag(s)
+                        }
+                    }
+                }
+
+                Section("账号与密码") {
+                    CopyableTextFieldRow(placeholder: "账号邮箱 *", text: $email, copyLabel: "账号邮箱") { v, l in
+                        store.copy(v, label: l)
+                    }
+                    .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
+
+                    CopyableTextFieldRow(placeholder: "登录密码", text: $password, copyLabel: "密码") { v, l in
+                        store.copy(v, label: l)
+                    }
+                    .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
+                }
+
+                if type == .email {
+                    Section("邮箱安全信息（支持 2FA）") {
+                        TextField("辅助 / 恢复邮箱（可选）", text: $recoveryEmail)
+                            .font(.system(.subheadline, design: .monospaced))
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        TextField("2FA 密钥（支持带空格或连续 Base32）", text: $totpSecret)
+                            .font(.system(.subheadline, design: .monospaced))
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                    }
+                } else {
+                    Section("Apple ID 地区与生日") {
+                        TextField("出生日期（如 1974/6/2）", text: $birthday)
+                            .font(.system(.subheadline, design: .monospaced))
+                        TextField("国家 / 地区（如 土耳其）", text: $region)
+                    }
+
+                    Section("密保问答（可选）") {
+                        qaRow(label: $qLabel1, answer: $qAns1)
+                        qaRow(label: $qLabel2, answer: $qAns2)
+                        qaRow(label: $qLabel3, answer: $qAns3)
+                    }
+                }
+
+                Section("其他") {
+                    TextField("备注", text: $notes)
+                    Toggle("置顶显示", isOn: $pinned)
+                }
+            }
+            .navigationTitle(existing == nil ? "新建账号" : "编辑账号")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("保存") {
+                        saveRecord()
+                    }
+                    .fontWeight(.semibold)
+                    .disabled(email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
+    }
+
+    private func qaRow(label: Binding<String>, answer: Binding<String>) -> some View {
+        HStack(spacing: 8) {
+            TextField("问题", text: label)
+                .frame(width: 72)
+            Divider()
+            TextField("密保答案", text: answer)
+                .font(.system(.subheadline, design: .monospaced))
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+        }
+    }
+
+    private func saveRecord() {
+        var sqs: [SecurityQuestion] = []
+        for (lbl, ans) in [(qLabel1, qAns1), (qLabel2, qAns2), (qLabel3, qAns3)] {
+            let trimmedAns = ans.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedAns.isEmpty {
+                sqs.append(SecurityQuestion(label: lbl.trimmingCharacters(in: .whitespacesAndNewlines), answer: trimmedAns))
+            }
+        }
+
+        let record = AccountRecord(
+            id: existing?.id ?? UUID(),
+            type: type,
+            email: email.trimmingCharacters(in: .whitespacesAndNewlines),
+            password: password.trimmingCharacters(in: .whitespacesAndNewlines),
+            recoveryEmail: type == .appleID ? "" : recoveryEmail.trimmingCharacters(in: .whitespacesAndNewlines),
+            totpSecret: type == .appleID ? "" : TOTPGenerator.normalizeBase32(totpSecret),
+            securityQuestions: type == .appleID ? sqs : [],
+            birthday: type == .appleID ? birthday.trimmingCharacters(in: .whitespacesAndNewlines) : "",
+            region: type == .appleID ? region.trimmingCharacters(in: .whitespacesAndNewlines) : "",
+            cooldownEndAt: type == .appleID ? existing?.cooldownEndAt : nil,
+            status: status,
+            tags: existing?.tags ?? [],
+            notes: notes.trimmingCharacters(in: .whitespacesAndNewlines),
+            pinned: pinned,
+            updatedAt: Date()
+        ).sanitized
+
+        store.saveAccount(record)
+        dismiss()
+    }
+}

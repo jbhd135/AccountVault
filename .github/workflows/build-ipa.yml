@@ -1,0 +1,72 @@
+name: Build Unsigned iOS IPA
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-ipa:
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: |
+          xcodebuild -version
+          xcrun simctl list devices available | head -n 25
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode Project
+        run: xcodegen generate
+
+      - name: Run Unit Tests (Parser, TOTP, Family Group, Excel)
+        run: |
+          SIM_ID=$(xcrun simctl list devices available iPhone -j | python3 -c "import json,sys; d=json.load(sys.stdin)['devices']; print(next(x['udid'] for _,v in sorted(d.items(), reverse=True) for x in v if x.get('isAvailable') and 'iPhone' in x.get('name','')))")
+          echo "Using Simulator UDID: $SIM_ID"
+          xcodebuild test \
+            -project AccountVault.xcodeproj \
+            -scheme AccountVault \
+            -destination "platform=iOS Simulator,id=$SIM_ID" \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Build Unsigned Release Archive
+        run: |
+          xcodebuild archive \
+            -project AccountVault.xcodeproj \
+            -scheme AccountVault \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -archivePath build/AccountVault.xcarchive \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Package Unsigned IPA
+        run: |
+          mkdir -p build/ipa/Payload
+          cp -R build/AccountVault.xcarchive/Products/Applications/AccountVault.app build/ipa/Payload/
+          cd build/ipa
+          zip -qr ../AccountVault-unsigned.ipa Payload
+          ls -lh ../AccountVault-unsigned.ipa
+
+      - name: Upload Unsigned IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AccountVault-unsigned-ipa
+          path: build/AccountVault-unsigned.ipa
+          retention-days: 30
+
+      - name: Create GitHub Release (on tag push)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: build/AccountVault-unsigned.ipa
