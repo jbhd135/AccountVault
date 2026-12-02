@@ -30,6 +30,19 @@ jobs:
           xcodegen generate
           git diff --exit-code AccountVault/Info.plist
 
+      - name: Inject Optional Supabase Config
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+        run: |
+          if [ -n "$SUPABASE_URL" ] && [ -n "$SUPABASE_ANON_KEY" ]; then
+            /usr/libexec/PlistBuddy -c "Set :SUPABASE_URL $SUPABASE_URL" AccountVault/Info.plist
+            /usr/libexec/PlistBuddy -c "Set :SUPABASE_ANON_KEY $SUPABASE_ANON_KEY" AccountVault/Info.plist
+            echo "Injected Supabase build-time config into Info.plist"
+          else
+            echo "No Supabase secrets configured; app will use in-app server configuration"
+          fi
+
       - name: Run Unit Tests (Parser, TOTP, Family Group, Excel)
         run: |
           SIM_ID=$(xcrun simctl list devices available iPhone -j | python3 -c "import json,sys; d=json.load(sys.stdin)['devices']; print(next(x['udid'] for _,v in sorted(d.items(), reverse=True) for x in v if x.get('isAvailable') and 'iPhone' in x.get('name','')))")

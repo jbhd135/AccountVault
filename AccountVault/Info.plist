@@ -38,6 +38,10 @@
 		<key>UIColorName</key>
 		<string>AccentColor</string>
 	</dict>
+	<key>SUPABASE_ANON_KEY</key>
+	<string></string>
+	<key>SUPABASE_URL</key>
+	<string></string>
 	<key>UISupportedInterfaceOrientations</key>
 	<array>
 		<string>UIInterfaceOrientationPortrait</string>

@@ -5,12 +5,14 @@ private enum ExportKind {
     case xlsx
     case csv
     case txt
+    case fullBackup
 
     var contentType: UTType {
         switch self {
         case .xlsx: return .xlsxSpreadsheet
         case .csv: return .commaSeparatedText
         case .txt: return .plainText
+        case .fullBackup: return .json
         }
     }
 
@@ -22,6 +24,7 @@ private enum ExportKind {
         case .xlsx: return "AccountVault_\(stamp).xlsx"
         case .csv: return "AccountVault_\(stamp).csv"
         case .txt: return "AccountVault_\(stamp).txt"
+        case .fullBackup: return "AccountVault_Backup_\(stamp).json"
         }
     }
 }
@@ -29,6 +32,7 @@ private enum ExportKind {
 private enum FilePickerPurpose {
     case bindCloudSync
     case oneOffImport
+    case restoreBackup
 }
 
 struct SyncSettingsView: View {
@@ -40,10 +44,139 @@ struct SyncSettingsView: View {
     @State private var exportKind: ExportKind = .xlsx
     @State private var exportDocument = ExportBinaryDocument(data: Data())
 
+    // Cloud & Backup Modals
+    @State private var showingServerConfig = false
+    @State private var showingSignOutDialog = false
+    @State private var showingExportBackupSheet = false
+    @State private var backupExportPassword = ""
+
+    @State private var pendingEncryptedEnvelope: VaultCryptoEnvelope?
+    @State private var backupDecryptPassword = ""
+    @State private var backupDecryptError: String?
+    @State private var pendingRestoredDatabase: VaultDatabase?
+
     var body: some View {
         NavigationStack {
             Form {
-                // Cloud Drive linkage (System Files app -> iCloud Drive / OneDrive / Google Drive)
+                // 1. Supabase Cloud Account & Multi-Device Sync
+                Section {
+                    if let session = store.cloudSession {
+                        HStack(spacing: 10) {
+                            Image(systemName: "person.crop.circle.badge.checkmark")
+                                .font(.title2)
+                                .foregroundStyle(Color.green)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(session.email)
+                                    .font(.subheadline.weight(.semibold))
+                                Text(store.isCloudSyncing ? "正在与云端同步..." : store.settings.lastCloudSyncDescription)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if store.isCloudSyncing {
+                                ProgressView()
+                            } else {
+                                Circle()
+                                    .fill(Color.green)
+                                    .frame(width: 9, height: 9)
+                            }
+                        }
+
+                        if let err = store.cloudSyncError, !err.isEmpty {
+                            Text("最近同步异常：\(err)")
+                                .font(.caption2)
+                                .foregroundStyle(.red)
+                        }
+
+                        Toggle("每次修改自动加密同步至云端", isOn: $store.settings.cloudSyncAutoEnabled)
+                            .onChange(of: store.settings.cloudSyncAutoEnabled) { _, _ in
+                                store.persist(triggerCloudSync: false)
+                            }
+
+                        Button {
+                            Task { await store.syncCloudNow(silent: false) }
+                        } label: {
+                            Label("立即双向云同步（拉取其他手机最新数据）", systemImage: "arrow.triangle.2.circlepath.icloud")
+                                .fontWeight(.semibold)
+                        }
+                        .disabled(store.isCloudSyncing)
+
+                        Button {
+                            store.copySupabaseConfigCode()
+                        } label: {
+                            Label("复制配置口令（发给另一台手机一键登录）", systemImage: "qrcode")
+                        }
+
+                        Button {
+                            showingServerConfig = true
+                        } label: {
+                            Label("查看 / 修改 Supabase 服务器配置", systemImage: "server.rack")
+                        }
+
+                        Button(role: .destructive) {
+                            showingSignOutDialog = true
+                        } label: {
+                            Label("退出云端账号", systemImage: "rectangle.portrait.and.arrow.right")
+                        }
+                    } else {
+                        HStack(spacing: 10) {
+                            Image(systemName: "icloud.slash")
+                                .font(.title3)
+                                .foregroundStyle(Color.orange)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("当前为本地离线模式")
+                                    .font(.subheadline.weight(.semibold))
+                                Text("登录云端账号后可在多台手机同步查看，重装换机不丢数据")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+
+                        Button {
+                            store.openCloudLoginGate()
+                        } label: {
+                            Label("登录 / 注册云端账号", systemImage: "person.badge.key.fill")
+                                .fontWeight(.semibold)
+                        }
+
+                        Button {
+                            showingServerConfig = true
+                        } label: {
+                            Label(
+                                store.hasSupabaseConfig ? "修改 Supabase 服务器配置" : "配置 Supabase 云端服务器",
+                                systemImage: "server.rack"
+                            )
+                        }
+                    }
+                } header: {
+                    Text("云端账号与多机同步（AES-256 端到端加密）")
+                } footer: {
+                    Text("另一台手机安装本软件后，粘贴配置口令并登录同一个账号密码，即可自动解密同步全部账号、家庭组、密保与备注。")
+                }
+
+                // 2. Full Backup & Restore for App Upgrade / Reinstall / Device Migration
+                Section {
+                    Button {
+                        backupExportPassword = ""
+                        showingExportBackupSheet = true
+                    } label: {
+                        Label("导出完整备份包（.json，可选加密密码）", systemImage: "externaldrive.badge.plus")
+                            .fontWeight(.semibold)
+                    }
+
+                    Button {
+                        filePickerPurpose = .restoreBackup
+                        showingFileImporter = true
+                    } label: {
+                        Label("从备份包恢复 / 合并旧版数据", systemImage: "arrow.counterclockwise.circle")
+                    }
+                } header: {
+                    Text("版本升级 / 换机数据迁移（100% 无损）")
+                } footer: {
+                    Text("• 同一证书直接覆盖安装（不卸载旧版）时，系统会自动保留旧版数据。\n• 若卸载重装、更换签名证书或换新手机，建议先点「导出完整备份包」存到手机「文件」或 iCloud Drive，或直接登录上方云端账号自动恢复。")
+                }
+
+                // 3. Cloud Drive linkage (System Files app -> iCloud Drive / OneDrive / Google Drive)
                 Section {
                     HStack {
                         VStack(alignment: .leading, spacing: 4) {
@@ -98,12 +231,10 @@ struct SyncSettingsView: View {
                         }
                     }
                 } header: {
-                    Text("系统「文件」网盘联动（iCloud Drive / OneDrive / Google Drive）")
-                } footer: {
-                    Text("使用方式：① 先点下方「导出双工作表 .xlsx」存到你的 iCloud Drive 或 OneDrive 文件夹；② 再点「绑定网盘里的 Excel 文件」选中它。以后手机修改自动写回，电脑直接用 Excel 打开查看或编辑，点「立即双向同步」即合并。")
+                    Text("系统「文件」网盘联动（iCloud Drive / OneDrive）")
                 }
 
-                // Excel Import & Export
+                // 4. Excel Import & Export
                 Section("Excel 导入与导出") {
                     Button {
                         triggerExport(.xlsx)
@@ -131,7 +262,7 @@ struct SyncSettingsView: View {
                     }
                 }
 
-                // Security & Privacy
+                // 5. Security & Privacy
                 Section("安全与隐私") {
                     Toggle("启动 / 切回前台需要 Face ID 解锁", isOn: $store.settings.faceIDEnabled)
                         .onChange(of: store.settings.faceIDEnabled) { _, _ in
@@ -165,7 +296,7 @@ struct SyncSettingsView: View {
                     }
                 }
 
-                // Stats & Demo Helper
+                // 6. Stats & Demo Helper
                 Section("本地加密保险箱") {
                     HStack {
                         Text("家庭组数量")
@@ -182,13 +313,60 @@ struct SyncSettingsView: View {
                     }
                 }
             }
-            .navigationTitle("网盘与安全")
+            .navigationTitle("云端与安全")
             .navigationBarTitleDisplayMode(.inline)
+            .sheet(isPresented: $showingServerConfig) {
+                SupabaseServerConfigSheet()
+            }
+            .sheet(isPresented: $showingExportBackupSheet) {
+                exportBackupPasswordSheet
+            }
+            .sheet(isPresented: Binding(
+                get: { pendingEncryptedEnvelope != nil },
+                set: { if !$0 { pendingEncryptedEnvelope = nil } }
+            )) {
+                decryptBackupPasswordSheet
+            }
+            .confirmationDialog("退出云端账号", isPresented: $showingSignOutDialog, titleVisibility: .visible) {
+                Button("退出登录（保留本机数据）") {
+                    store.signOutCloud(clearLocalData: false)
+                }
+                Button("退出登录并清空本机缓存", role: .destructive) {
+                    store.signOutCloud(clearLocalData: true)
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("云端数据安全保留在你的账号中，重新登录随时可拉回。")
+            }
+            .confirmationDialog(
+                "选择备份恢复方式",
+                isPresented: Binding(
+                    get: { pendingRestoredDatabase != nil },
+                    set: { if !$0 { pendingRestoredDatabase = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                if let db = pendingRestoredDatabase {
+                    Button("合并恢复（保留现有 + 导入 \(db.familyGroups.count) 组 / \(db.records.count) 条）") {
+                        store.restoreFromBackupDatabase(db, replaceExisting: false)
+                        pendingRestoredDatabase = nil
+                    }
+                    Button("全量覆盖本机数据", role: .destructive) {
+                        store.restoreFromBackupDatabase(db, replaceExisting: true)
+                        pendingRestoredDatabase = nil
+                    }
+                    Button("取消", role: .cancel) {
+                        pendingRestoredDatabase = nil
+                    }
+                }
+            } message: {
+                if let db = pendingRestoredDatabase {
+                    Text("已读取备份：家庭组 \(db.familyGroups.count) 组、独立账号 \(db.records.count) 条。")
+                }
+            }
             .fileImporter(
                 isPresented: $showingFileImporter,
-                allowedContentTypes: filePickerPurpose == .bindCloudSync
-                    ? [.xlsxSpreadsheet, .commaSeparatedText]
-                    : [.xlsxSpreadsheet, .commaSeparatedText, .plainText],
+                allowedContentTypes: allowedTypesForCurrentPurpose,
                 allowsMultipleSelection: false
             ) { result in
                 switch result {
@@ -199,6 +377,8 @@ struct SyncSettingsView: View {
                         store.bindSyncFile(url: first)
                     case .oneOffImport:
                         store.importOneOffFile(url: first)
+                    case .restoreBackup:
+                        handleBackupFileSelection(url: first)
                     }
                 case .failure(let error):
                     store.showToast("选择文件失败：\(error.localizedDescription)")
@@ -212,11 +392,133 @@ struct SyncSettingsView: View {
             ) { result in
                 switch result {
                 case .success:
-                    store.showToast("导出成功，可在「文件」网盘中查看")
+                    store.showToast("导出成功，可在「文件」中查看或发送给新设备")
                 case .failure(let error):
                     store.showToast("导出失败：\(error.localizedDescription)")
                 }
             }
+        }
+    }
+
+    private var allowedTypesForCurrentPurpose: [UTType] {
+        switch filePickerPurpose {
+        case .bindCloudSync:
+            return [.xlsxSpreadsheet, .commaSeparatedText]
+        case .oneOffImport:
+            return [.xlsxSpreadsheet, .commaSeparatedText, .plainText]
+        case .restoreBackup:
+            return [.json, .data, .plainText]
+        }
+    }
+
+    private var exportBackupPasswordSheet: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    SecureField("设置加密密码（留空则导出普通 JSON 备份）", text: $backupExportPassword)
+                } header: {
+                    Text("备份加密密码（可选）")
+                } footer: {
+                    Text("设置密码后将使用 AES-256-GCM 加密，换手机/重装恢复时需输入同一密码；如果仅存在私人 iCloud 目录也可留空快速导出。")
+                }
+
+                Section {
+                    Button {
+                        do {
+                            let data = try store.exportFullBackupData(password: backupExportPassword)
+                            exportKind = .fullBackup
+                            exportDocument = ExportBinaryDocument(data: data)
+                            showingExportBackupSheet = false
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                                showingExporter = true
+                            }
+                        } catch {
+                            store.showToast("生成备份失败：\(error.localizedDescription)")
+                        }
+                    } label: {
+                        Text(backupExportPassword.isEmpty ? "立即导出完整备份（.json）" : "立即导出加密备份（AES-256）")
+                            .fontWeight(.semibold)
+                            .frame(maxWidth: .infinity)
+                    }
+                }
+            }
+            .navigationTitle("导出完整备份")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("取消") { showingExportBackupSheet = false }
+                }
+            }
+        }
+        .presentationDetents([.medium])
+    }
+
+    private var decryptBackupPasswordSheet: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    SecureField("输入导出时设置的备份密码", text: $backupDecryptPassword)
+                    if let err = backupDecryptError {
+                        Text(err)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                } header: {
+                    Text("此备份已加密")
+                }
+
+                Section {
+                    Button("解密并继续") {
+                        guard let env = pendingEncryptedEnvelope else { return }
+                        do {
+                            let db = try VaultBackupCodec.decrypt(envelope: env, password: backupDecryptPassword)
+                            pendingEncryptedEnvelope = nil
+                            backupDecryptPassword = ""
+                            backupDecryptError = nil
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                                pendingRestoredDatabase = db
+                            }
+                        } catch {
+                            backupDecryptError = error.localizedDescription
+                        }
+                    }
+                    .fontWeight(.semibold)
+                    .disabled(backupDecryptPassword.isEmpty)
+                }
+            }
+            .navigationTitle("解锁加密备份")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("取消") {
+                        pendingEncryptedEnvelope = nil
+                        backupDecryptPassword = ""
+                        backupDecryptError = nil
+                    }
+                }
+            }
+        }
+        .presentationDetents([.medium])
+    }
+
+    private func handleBackupFileSelection(url: URL) {
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+
+        do {
+            let data = try Data(contentsOf: url)
+            switch VaultBackupCodec.inspect(data: data) {
+            case .encrypted(let env):
+                backupDecryptPassword = ""
+                backupDecryptError = nil
+                pendingEncryptedEnvelope = env
+            case .plain(let db):
+                pendingRestoredDatabase = db
+            case .invalid:
+                store.showToast("该文件不是有效的 AccountVault 备份包")
+            }
+        } catch {
+            store.showToast("读取备份文件失败：\(error.localizedDescription)")
         }
     }
 
@@ -229,6 +531,8 @@ struct SyncSettingsView: View {
             exportDocument = ExportBinaryDocument(data: ExcelCodec.exportAccountsCSV(records: store.records))
         case .txt:
             exportDocument = ExportBinaryDocument(data: ExcelCodec.exportFormattedText(records: store.records, familyGroups: store.familyGroups))
+        case .fullBackup:
+            break
         }
         showingExporter = true
     }

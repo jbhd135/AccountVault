@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct AccountDetailSheet: View {
     @EnvironmentObject private var store: VaultStore
@@ -6,6 +7,9 @@ struct AccountDetailSheet: View {
 
     let recordID: UUID
     let onEdit: (AccountRecord) -> Void
+    let onAssignToFamily: (AccountRecord) -> Void
+
+    @State private var showingNoteEditor = false
 
     private var record: AccountRecord? {
         store.records.first { $0.id == recordID }
@@ -111,9 +115,50 @@ struct AccountDetailSheet: View {
                             }
                         }
 
-                        if !r.notes.isEmpty {
-                            detailRow(title: "备注", display: r.notes, copyValue: r.notes, copyLabel: "备注")
+                        // Always-visible Note card with quick edit & copy
+                        HStack(alignment: .top, spacing: 10) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("备注")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                Text(r.notes.isEmpty ? "暂无备注，点右侧可快速添加" : r.notes)
+                                    .font(.subheadline)
+                                    .foregroundStyle(r.notes.isEmpty ? .tertiary : .primary)
+                            }
+                            Spacer()
+                            HStack(spacing: 6) {
+                                if !r.notes.isEmpty {
+                                    Button("复制") {
+                                        store.copy(r.notes, label: "备注")
+                                    }
+                                    .font(.caption.weight(.medium))
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                }
+                                Button(r.notes.isEmpty ? "添加" : "修改") {
+                                    showingNoteEditor = true
+                                }
+                                .font(.caption.weight(.medium))
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
                         }
+                        .padding(12)
+                        .background(Color(.secondarySystemGroupedBackground))
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+
+                        // Quick Family Assembly Action
+                        Button {
+                            onAssignToFamily(r)
+                        } label: {
+                            Label("快捷组建 / 加入家庭组", systemImage: "person.3.sequence.fill")
+                                .font(.subheadline.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(.green)
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
 
                         // Unified Copy Template Preview
                         VStack(alignment: .leading, spacing: 6) {
@@ -166,6 +211,15 @@ struct AccountDetailSheet: View {
                     }
                     ToolbarItem(placement: .topBarTrailing) {
                         Button("编辑") { onEdit(r) }
+                    }
+                }
+                .sheet(isPresented: $showingNoteEditor) {
+                    QuickNoteEditSheet(
+                        title: r.type == .appleID ? "Apple ID 备注" : "邮箱账号备注",
+                        subtitle: r.email,
+                        initialNote: r.notes
+                    ) { newNote in
+                        store.updateAccountNote(accountID: r.id, note: newNote)
                     }
                 }
             } else {
@@ -249,6 +303,15 @@ struct AccountEditSheet: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    Button {
+                        pasteAccountFromClipboard()
+                    } label: {
+                        Label("一键粘贴剪贴板自动识别填充", systemImage: "doc.on.clipboard.fill")
+                            .fontWeight(.semibold)
+                    }
+                }
+
                 Section("基本属性") {
                     Picker("账号类型", selection: $type) {
                         ForEach(AccountType.allCases) { t in
@@ -299,8 +362,9 @@ struct AccountEditSheet: View {
                     }
                 }
 
-                Section("其他") {
-                    TextField("备注", text: $notes)
+                Section("备注与置顶") {
+                    TextField("备注（如用途、来源、客户信息等）", text: $notes, axis: .vertical)
+                        .lineLimit(2...5)
                     Toggle("置顶显示", isOn: $pinned)
                 }
             }
@@ -319,6 +383,38 @@ struct AccountEditSheet: View {
                 }
             }
         }
+    }
+
+    private func pasteAccountFromClipboard() {
+        guard let clip = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines), !clip.isEmpty else {
+            store.showToast("剪贴板为空")
+            return
+        }
+        guard let first = SmartParser.parseAccounts(from: clip).first?.record else {
+            store.showToast("未在剪贴板识别到账号信息")
+            return
+        }
+        type = first.type
+        if !first.email.isEmpty { email = first.email }
+        if !first.password.isEmpty { password = first.password }
+        if !first.effectiveRecoveryEmail.isEmpty { recoveryEmail = first.effectiveRecoveryEmail }
+        if first.hasTOTP { totpSecret = TOTPGenerator.formatGrouped(first.effectiveTOTPSecret) }
+        if !first.birthday.isEmpty { birthday = first.birthday }
+        if !first.region.isEmpty { region = first.region }
+        if first.securityQuestions.indices.contains(0) {
+            qLabel1 = first.securityQuestions[0].label
+            qAns1 = first.securityQuestions[0].answer
+        }
+        if first.securityQuestions.indices.contains(1) {
+            qLabel2 = first.securityQuestions[1].label
+            qAns2 = first.securityQuestions[1].answer
+        }
+        if first.securityQuestions.indices.contains(2) {
+            qLabel3 = first.securityQuestions[2].label
+            qAns3 = first.securityQuestions[2].answer
+        }
+        if !first.notes.isEmpty { notes = first.notes }
+        store.showToast("已一键粘贴识别为 \(first.type.displayName)")
     }
 
     private func qaRow(label: Binding<String>, answer: Binding<String>) -> some View {

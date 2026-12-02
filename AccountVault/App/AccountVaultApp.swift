@@ -9,38 +9,62 @@ struct AccountVaultApp: App {
     var body: some Scene {
         WindowGroup {
             ZStack {
-                MainTabView()
-                    .environmentObject(store)
-                    .blur(radius: (showPrivacyBlur || store.isLocked) ? 16 : 0)
-                    .allowsHitTesting(!store.isLocked)
+                if store.requiresAuthGate {
+                    AuthGateView()
+                        .environmentObject(store)
 
-                if store.isLocked {
-                    LockScreenOverlayView {
-                        store.authenticateWithBiometrics()
+                    if let toast = store.toastMessage {
+                        VStack {
+                            Spacer()
+                            ToastBannerView(message: toast)
+                                .padding(.bottom, 28)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                } else {
+                    MainTabView()
+                        .environmentObject(store)
+                        .blur(radius: (showPrivacyBlur || store.isLocked) ? 16 : 0)
+                        .allowsHitTesting(!store.isLocked)
+
+                    if store.isLocked {
+                        LockScreenOverlayView {
+                            store.authenticateWithBiometrics()
+                        }
                     }
                 }
             }
             .onAppear {
-                if store.isLocked {
-                    store.authenticateWithBiometrics()
+                if !store.requiresAuthGate {
+                    if store.isLocked {
+                        store.authenticateWithBiometrics()
+                    }
+                    if store.cloudSession != nil && store.settings.cloudSyncAutoEnabled {
+                        Task { await store.syncCloudNow(silent: true) }
+                    }
                 }
             }
             .onChange(of: scenePhase) { _, newPhase in
                 switch newPhase {
                 case .active:
                     showPrivacyBlur = false
-                    if store.isLocked {
-                        store.authenticateWithBiometrics()
+                    if !store.requiresAuthGate {
+                        if store.isLocked {
+                            store.authenticateWithBiometrics()
+                        }
+                        if store.cloudSession != nil && store.settings.cloudSyncAutoEnabled {
+                            Task { await store.syncCloudNow(silent: true) }
+                        }
                     }
                 case .inactive:
-                    if store.settings.blurInBackground {
+                    if !store.requiresAuthGate && store.settings.blurInBackground {
                         showPrivacyBlur = true
                     }
                 case .background:
-                    if store.settings.blurInBackground {
+                    if !store.requiresAuthGate && store.settings.blurInBackground {
                         showPrivacyBlur = true
                     }
-                    if store.settings.faceIDEnabled {
+                    if !store.requiresAuthGate && store.settings.faceIDEnabled {
                         store.isLocked = true
                     }
                 @unknown default:

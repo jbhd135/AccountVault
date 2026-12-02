@@ -57,6 +57,28 @@
 
 ## 手机与电脑 Excel 联动使用方法
 
-1. 打开 App 进入 **「网盘」** Tab，点击 **「导出双工作表 Excel (.xlsx)」**，将其保存到你的 **iCloud Drive** 或 **OneDrive** 文件夹（例如 `iCloud Drive/AccountVault/accounts.xlsx`）。
+1. 打开 App 进入 **「云端」** Tab，点击 **「导出双工作表 Excel (.xlsx)」**，将其保存到你的 **iCloud Drive** 或 **OneDrive** 文件夹（例如 `iCloud Drive/AccountVault/accounts.xlsx`）。
 2. 再点击 **「绑定网盘里的 Excel 文件」**，选中刚刚保存的那个 `.xlsx` 文件。
 3. 以后你在 iPhone 上新增/修改/续期/删除，都会自动写回网盘表格；在电脑上直接用 Excel / WPS 打开即可随时查看或修改，改完后在手机端点 **「立即双向同步网盘表格」** 即可合并最新数据。
+
+---
+
+## Supabase 账号登录与多手机同步配置（3 分钟免费开启）
+
+1. 前往 [supabase.com](https://supabase.com) 免费创建一个新项目。
+2. 在项目左侧进入 **SQL Editor -> New query**，复制粘贴仓库中的 [`supabase/schema.sql`](supabase/schema.sql) 并点击 **Run**，创建带行级安全策略（RLS）的 `user_vaults` 表。
+3. （推荐）在 **Authentication -> Providers -> Email** 中关闭 **Confirm email**，这样注册新账号后可直接免邮箱验证登录。
+4. 在 **Project Settings -> API** 中复制 **Project URL** 和 **anon / publishable key**：
+   - **方式 A（App 内直接填）**：打开 App 登录页点 **「配置 Supabase 服务器」** 填入保存；之后可点 **「复制配置口令（`avcfg://...`）」** 发给另一台手机一键导入。
+   - **方式 B（编译内置）**：在 GitHub 仓库 **Settings -> Secrets and variables -> Actions** 添加 `SUPABASE_URL` 与 `SUPABASE_ANON_KEY`，后续 CI 编译的 `.ipa` 将自动预配置服务器地址。
+5. 所有账号、密码、密保与 2FA 均在手机端使用 **PBKDF2-HMAC-SHA256 + AES-256-GCM** 端到端加密后再上传云端，服务端无法查看明文。
+
+---
+
+## 版本升级 / 换机数据恢复说明
+
+- **同签名证书直接覆盖安装（不卸载旧版）**：iOS 自动保留应用沙盒与 Keychain，新版数据结构完全向后兼容，旧数据直接无损继承。
+- **卸载重装 / 换签名证书 / 换新手机**：
+  - 已登录 **Supabase 云端账号**：在新版或新手机上登录同一账号密码，自动从云端拉回并解密全部数据。
+  - 离线用户：升级前在 **「云端」** Tab 点击 **「导出完整备份包（.json）」** 存至「文件 / iCloud Drive」，安装新版后点击 **「从备份包恢复 / 合并旧版数据」** 即可 100% 无损恢复。
+

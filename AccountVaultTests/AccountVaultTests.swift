@@ -203,4 +203,221 @@ final class AccountVaultTests: XCTestCase {
         XCTAssertNotNil(decoded)
         XCTAssertEqual(Int(decoded!.timeIntervalSince1970), Int(target.timeIntervalSince1970))
     }
+
+    func testLegacyV1DatabaseBackwardCompatibility() throws {
+        // Simulate a v1.0.1 VaultDatabase JSON lacking planType, appleID.notes, masterAccount.notes, deletedIDs, and Supabase settings
+        let legacyJSON = """
+        {
+          "version": 1,
+          "records": [
+            {
+              "id": "11111111-1111-1111-1111-111111111111",
+              "type": "apple_id",
+              "email": "legacy.apple@example.com",
+              "password": "OldPassword1",
+              "region": "土耳其",
+              "notes": "旧版备注"
+            }
+          ],
+          "familyGroups": [
+            {
+              "id": "22222222-2222-2222-2222-222222222222",
+              "name": "20x长期车队1225",
+              "renewalDate": "1225",
+              "maxMembers": 5,
+              "appleID": {
+                "email": "legacy.apple@example.com",
+                "password": "OldPassword1",
+                "region": "土耳其"
+              },
+              "masterAccount": {
+                "email": "legacy.master@example.com",
+                "password": "MasterOld",
+                "expiry": "1225"
+              },
+              "members": [
+                {
+                  "id": "33333333-3333-3333-3333-333333333333",
+                  "email": "legacy.sub@example.com",
+                  "expiry": "1207"
+                }
+              ],
+              "notes": "旧组备注"
+            }
+          ],
+          "settings": {
+            "cloudDriveName": "iCloud Drive",
+            "syncFormat": "xlsx",
+            "autoSyncEnabled": true,
+            "faceIDEnabled": false
+          }
+        }
+        """
+
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let db = try decoder.decode(VaultDatabase.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(db.records.count, 1)
+        XCTAssertEqual(db.records[0].notes, "旧版备注")
+        XCTAssertEqual(db.familyGroups.count, 1)
+        XCTAssertEqual(db.familyGroups[0].planType, .twentyX)
+        XCTAssertEqual(db.familyGroups[0].notes, "旧组备注")
+        XCTAssertEqual(db.familyGroups[0].appleID.notes, "")
+        XCTAssertEqual(db.familyGroups[0].masterAccount.notes, "")
+        XCTAssertTrue(db.deletedRecordIDs.isEmpty)
+        XCTAssertTrue(db.settings.supabaseURL.isEmpty)
+    }
+
+    func testFamilyPlanTypesAndAllNotesXLSXRoundTrip() throws {
+        let group = FamilyGroup(
+            name: "Pro大客户专车1230",
+            planType: .pro,
+            renewalDate: "1230",
+            maxMembers: 6,
+            appleID: FamilyAppleID(
+                email: "pro.apple@example.com",
+                password: "ProApplePwd",
+                region: "美国",
+                notes: "美区礼品卡余额充足"
+            ),
+            masterAccount: FamilyMasterAccount(
+                email: "pro.master@example.com",
+                password: "ProMasterPwd",
+                expiry: "1230",
+                notes: "管理员主号已绑定备邮"
+            ),
+            members: [
+                FamilyMember(email: "vip1@example.com", expiry: "20270115", note: "微信张三已付年费"),
+                FamilyMember(email: "vip2@example.com", expiry: "1220", note: "客户李四")
+            ],
+            notes: "Pro 专属车队备注"
+        )
+
+        let xlsx = ExcelCodec.exportXLSX(records: [], familyGroups: [group])
+        let imported = try ExcelCodec.importXLSX(data: xlsx)
+        XCTAssertEqual(imported.familyGroups.count, 1)
+        let g = imported.familyGroups[0]
+        XCTAssertEqual(g.planType, .pro)
+        XCTAssertEqual(g.maxMembers, 6)
+        XCTAssertEqual(g.notes, "Pro 专属车队备注")
+        XCTAssertEqual(g.appleID.notes, "美区礼品卡余额充足")
+        XCTAssertEqual(g.masterAccount.notes, "管理员主号已绑定备邮")
+        XCTAssertEqual(g.members.count, 2)
+        XCTAssertEqual(g.members[0].note, "微信张三已付年费")
+        XCTAssertEqual(g.members[1].note, "客户李四")
+    }
+
+    func testFamilySectionPasteHelpers() {
+        let appleText = "paste.apple@example.com----密码：Ap123----朋友：Tom----工作：Dev----父母：City----1992/3/4----日本\t20x日区续费1220"
+        let appleParsed = SmartParser.parseAppleIDInput(appleText)
+        XCTAssertNotNil(appleParsed)
+        XCTAssertEqual(appleParsed?.appleID.email, "paste.apple@example.com")
+        XCTAssertEqual(appleParsed?.appleID.password, "Ap123")
+        XCTAssertEqual(appleParsed?.appleID.securityQuestions.count, 3)
+        XCTAssertEqual(appleParsed?.appleID.region, "日本")
+        XCTAssertEqual(appleParsed?.groupNameHint, "20x日区续费1220")
+        XCTAssertEqual(FamilyPlanType.infer(from: appleParsed?.groupNameHint ?? ""), .twentyX)
+
+        let masterText = "paste.master@example.com MasterPass99 JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP\t1218"
+        let masterParsed = SmartParser.parseMasterInput(masterText)
+        XCTAssertNotNil(masterParsed)
+        XCTAssertEqual(masterParsed?.email, "paste.master@example.com")
+        XCTAssertEqual(masterParsed?.password, "MasterPass99")
+        XCTAssertEqual(masterParsed?.totpSecret, "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP")
+        XCTAssertEqual(masterParsed?.expiry, "1218")
+
+        let subLines = """
+        sub1@example.com\t1207\t客户A
+        sub2@example.com 20270201 客户B
+        sub3@example.com
+        """
+        let subs = SmartParser.parseSubAccountLines(from: subLines)
+        XCTAssertEqual(subs.count, 3)
+        XCTAssertEqual(subs[0].email, "sub1@example.com")
+        XCTAssertEqual(subs[0].expiry, "1207")
+        XCTAssertEqual(subs[0].note, "客户A")
+        XCTAssertEqual(subs[1].email, "sub2@example.com")
+        XCTAssertEqual(subs[1].expiry, "20270201")
+        XCTAssertEqual(subs[1].note, "客户B")
+        XCTAssertEqual(subs[2].email, "sub3@example.com")
+    }
+
+    func testEncryptedBackupAndWrongPasswordRejection() throws {
+        let db = VaultDatabase(
+            records: [
+                AccountRecord(type: .email, email: "e2ee@example.com", password: "TopSecret", notes: "重要备注")
+            ],
+            familyGroups: [
+                FamilyGroup(name: "Pro测试组", planType: .pro, notes: "加密同步备注")
+            ]
+        )
+
+        let encrypted = try VaultBackupCodec.exportBackup(database: db, password: "MyStrongPassword#2026")
+        switch VaultBackupCodec.inspect(data: encrypted) {
+        case .encrypted(let envelope):
+            let restored = try VaultBackupCodec.decrypt(envelope: envelope, password: "MyStrongPassword#2026")
+            XCTAssertEqual(restored.records.count, 1)
+            XCTAssertEqual(restored.records[0].email, "e2ee@example.com")
+            XCTAssertEqual(restored.records[0].notes, "重要备注")
+            XCTAssertEqual(restored.familyGroups.count, 1)
+            XCTAssertEqual(restored.familyGroups[0].planType, .pro)
+
+            XCTAssertThrowsError(try VaultBackupCodec.decrypt(envelope: envelope, password: "WrongPassword"))
+        default:
+            XCTFail("Expected encrypted backup envelope")
+        }
+
+        let plain = try VaultBackupCodec.exportBackup(database: db, password: nil)
+        switch VaultBackupCodec.inspect(data: plain) {
+        case .plain(let restored):
+            XCTAssertEqual(restored.records.count, 1)
+            XCTAssertEqual(restored.familyGroups[0].planType, .pro)
+        default:
+            XCTFail("Expected plain backup")
+        }
+    }
+
+    func testMultiDeviceMergeWithTombstones() {
+        let t1 = Date(timeIntervalSince1970: 1_796_000_000)
+        let t2 = t1.addingTimeInterval(60)
+        let t3 = t1.addingTimeInterval(120)
+
+        let sharedID = UUID()
+        let deletedID = UUID()
+        let phoneBOnlyID = UUID()
+
+        let local = VaultDatabase(
+            records: [
+                AccountRecord(id: sharedID, type: .email, email: "shared@example.com", password: "Old", notes: "旧备注", updatedAt: t1),
+                AccountRecord(id: deletedID, type: .email, email: "to.delete@example.com", password: "Pwd", updatedAt: t1)
+            ],
+            deletedRecordIDs: [:]
+        )
+
+        let remote = VaultDatabase(
+            records: [
+                AccountRecord(id: sharedID, type: .email, email: "shared@example.com", password: "New", notes: "新备注", updatedAt: t2),
+                AccountRecord(id: phoneBOnlyID, type: .appleID, email: "phoneb@example.com", password: "Ap", region: "美区", updatedAt: t2)
+            ],
+            deletedRecordIDs: [deletedID.uuidString: t3]
+        )
+
+        let merged = VaultMergeEngine.merge(local: local, remote: remote, now: t3)
+        XCTAssertEqual(merged.records.count, 2)
+        XCTAssertNil(merged.records.first { $0.id == deletedID })
+        XCTAssertEqual(merged.records.first { $0.id == sharedID }?.notes, "新备注")
+        XCTAssertEqual(merged.records.first { $0.id == sharedID }?.password, "New")
+        XCTAssertNotNil(merged.records.first { $0.id == phoneBOnlyID })
+    }
+
+    func testSupabaseConfigCodeRoundTrip() {
+        let cfg = SupabaseConfig(url: "https://demo12345.supabase.co/", anonKey: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.test")
+        XCTAssertTrue(cfg.isValid)
+        let code = cfg.encodeConfigCode()
+        XCTAssertTrue(code.hasPrefix("avcfg://"))
+        let decoded = SupabaseConfig.decodeConfigCode(code)
+        XCTAssertEqual(decoded?.url, "https://demo12345.supabase.co")
+        XCTAssertEqual(decoded?.anonKey, "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.test")
+        XCTAssertNil(SupabaseConfig.decodeConfigCode("invalid-string"))
+    }
 }

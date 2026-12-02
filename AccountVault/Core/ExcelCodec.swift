@@ -14,7 +14,7 @@ enum ExcelCodec {
     ]
 
     static let familyHeaders: [String] = [
-        "角色", "账号信息", "到期/续费备注", "到期状态", "72h限购开放"
+        "角色", "账号信息", "到期/续费备注", "到期状态", "72h限购开放", "套餐类型", "账号备注", "家庭组备注"
     ]
 
     // MARK: - Export UTF-8 BOM CSV (Excel-safe Chinese encoding)
@@ -67,13 +67,16 @@ enum ExcelCodec {
         var familyStyles: [Int] = [1]
 
         for (gIdx, g) in familyGroups.enumerated() {
-            let maxSlots = max(5, g.maxMembers)
+            let maxSlots = g.effectiveMaxSlots
             familyRows.append([
                 "组#\(gIdx + 1) 订阅Apple ID",
                 g.appleID.oneLineFormatted,
                 g.name.isEmpty ? g.renewalDate : g.name,
                 "\(g.filledCount)/\(maxSlots)车位",
-                Cooldown72hHelper.formatStorageDate(g.appleID.cooldownEndAt)
+                Cooldown72hHelper.formatStorageDate(g.appleID.cooldownEndAt),
+                g.planType.rawValue,
+                g.appleID.notes,
+                g.notes
             ])
             familyStyles.append(2) // Green fill
 
@@ -89,6 +92,9 @@ enum ExcelCodec {
                 masterInfo,
                 g.masterAccount.expiry,
                 masterExp.badgeText,
+                "",
+                "",
+                g.masterAccount.notes,
                 ""
             ])
             familyStyles.append(3) // Amber fill
@@ -97,19 +103,19 @@ enum ExcelCodec {
                 if i < g.members.count, !g.members[i].email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     let m = g.members[i]
                     let exp = ExpiryDateHelper.parse(m.expiry)
-                    familyRows.append(["子账号 #\(i + 1)", m.email, m.expiry, exp.badgeText, ""])
+                    familyRows.append(["子账号 #\(i + 1)", m.email, m.expiry, exp.badgeText, "", "", m.note, ""])
                 } else {
-                    familyRows.append(["子账号 #\(i + 1)", "（空车位）", "", "可上车", ""])
+                    familyRows.append(["子账号 #\(i + 1)", "（空车位）", "", "可上车", "", "", "", ""])
                 }
                 familyStyles.append(0)
             }
-            familyRows.append(["", "", "", "", ""])
+            familyRows.append(["", "", "", "", "", "", "", ""])
             familyStyles.append(0)
         }
 
         let familySheetXML = buildWorksheetXML(
             rows: familyRows,
-            colWidths: [18, 66, 22, 18, 22],
+            colWidths: [18, 66, 22, 18, 22, 10, 24, 26],
             styleForRow: { rIdx in rIdx < familyStyles.count ? familyStyles[rIdx] : 0 }
         )
 
@@ -265,39 +271,54 @@ enum ExcelCodec {
             let role = row.indices.contains(0) ? row[0].trimmingCharacters(in: .whitespacesAndNewlines) : ""
             let info = row.indices.contains(1) ? row[1].trimmingCharacters(in: .whitespacesAndNewlines) : ""
             let right = row.indices.contains(2) ? row[2].trimmingCharacters(in: .whitespacesAndNewlines) : ""
+            let colStatus = row.indices.contains(3) ? row[3].trimmingCharacters(in: .whitespacesAndNewlines) : ""
             let colCooldown = row.indices.contains(4) ? row[4].trimmingCharacters(in: .whitespacesAndNewlines) : ""
+            let colPlan = row.indices.contains(5) ? row[5].trimmingCharacters(in: .whitespacesAndNewlines) : ""
+            let colItemNote = row.indices.contains(6) ? row[6].trimmingCharacters(in: .whitespacesAndNewlines) : ""
+            let colGroupNote = row.indices.contains(7) ? row[7].trimmingCharacters(in: .whitespacesAndNewlines) : ""
 
             if role.contains("Apple ID") || role.contains("订阅") {
                 if let g = current { groups.append(g) }
                 let parsedApple = SmartParser.parseSingleLine(info)?.record
                 let ren = SmartParser.firstMatch(right, pattern: #"(\d{8}|\d{4})"#, group: 1) ?? ""
+                let groupName = right.isEmpty ? "家庭组" : right
+                let parsedPlan = FamilyPlanType.allCases.first { $0.rawValue.caseInsensitiveCompare(colPlan) == .orderedSame }
+                    ?? FamilyPlanType.infer(from: groupName)
+                let parsedMaxSlots = SmartParser.firstMatch(colStatus, pattern: #"\d+/(\d+)"#, group: 1).flatMap(Int.init) ?? 5
+                let appleNote = !colItemNote.isEmpty ? colItemNote : (parsedApple?.notes ?? "")
+
                 current = FamilyGroup(
-                    name: right.isEmpty ? "家庭组" : right,
+                    name: groupName,
+                    planType: parsedPlan,
                     renewalDate: ren,
-                    maxMembers: 5,
+                    maxMembers: max(1, parsedMaxSlots),
                     appleID: FamilyAppleID(
                         email: parsedApple?.email ?? info,
                         password: parsedApple?.password ?? "",
                         securityQuestions: parsedApple?.securityQuestions ?? [],
                         birthday: parsedApple?.birthday ?? "",
                         region: parsedApple?.region ?? "",
-                        cooldownEndAt: Cooldown72hHelper.parseStorageDate(colCooldown)
+                        cooldownEndAt: Cooldown72hHelper.parseStorageDate(colCooldown),
+                        notes: appleNote
                     ),
                     masterAccount: FamilyMasterAccount(),
-                    members: []
+                    members: [],
+                    notes: colGroupNote
                 )
             } else if role.contains("主账号") || role.contains("主号") {
                 let parsedMaster = SmartParser.parseSingleLine(info)?.record
+                let masterNote = !colItemNote.isEmpty ? colItemNote : (parsedMaster?.notes ?? "")
                 current?.masterAccount = FamilyMasterAccount(
                     email: parsedMaster?.email ?? info,
                     password: parsedMaster?.password ?? "",
                     totpSecret: parsedMaster?.effectiveTOTPSecret ?? "",
                     recoveryEmail: parsedMaster?.effectiveRecoveryEmail ?? "",
-                    expiry: right
+                    expiry: right,
+                    notes: masterNote
                 )
             } else if role.contains("子账号") || role.contains("成员") {
                 if !info.isEmpty && !info.contains("空车位") {
-                    current?.members.append(FamilyMember(email: info, expiry: right))
+                    current?.members.append(FamilyMember(email: info, expiry: right, note: colItemNote))
                 }
             }
         }

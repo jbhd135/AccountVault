@@ -458,27 +458,14 @@ enum SmartParser {
                     password: parsedMaster?.password ?? "",
                     totpSecret: parsedMaster?.effectiveTOTPSecret ?? "",
                     recoveryEmail: parsedMaster?.effectiveRecoveryEmail ?? "",
-                    expiry: row2.right
+                    expiry: row2.right,
+                    notes: parsedMaster?.notes ?? ""
                 )
             }
 
             var members: [FamilyMember] = []
             if lines.count >= 3 {
-                for i in 2..<lines.count {
-                    let rm = splitRowAndRightColumn(lines[i])
-                    let pm = parseSingleLine(rm.left)?.record
-                    let email = (pm?.email.isEmpty == false ? pm?.email : nil)
-                        ?? firstMatch(rm.left, pattern: emailExtractPattern)
-                        ?? ""
-                    if !email.isEmpty || !rm.right.isEmpty {
-                        members.append(FamilyMember(
-                            email: email.isEmpty ? rm.left : email,
-                            expiry: rm.right,
-                            password: pm?.password ?? "",
-                            note: ""
-                        ))
-                    }
-                }
+                members = parseSubAccountLines(from: lines[2...].joined(separator: "\n"))
             }
 
             let apple = FamilyAppleID(
@@ -486,7 +473,8 @@ enum SmartParser {
                 password: parsedApple?.password ?? "",
                 securityQuestions: parsedApple?.securityQuestions ?? [],
                 birthday: parsedApple?.birthday ?? "",
-                region: parsedApple?.region ?? ""
+                region: parsedApple?.region ?? "",
+                notes: parsedApple?.notes ?? ""
             )
 
             guard !apple.email.isEmpty || !master.email.isEmpty || !members.isEmpty else {
@@ -496,6 +484,7 @@ enum SmartParser {
             let defaultName = !row1.right.isEmpty ? row1.right : (apple.region.isEmpty ? "新家庭组" : "\(apple.region)家庭组")
             return FamilyGroup(
                 name: defaultName,
+                planType: FamilyPlanType.infer(from: defaultName),
                 renewalDate: renewalDate,
                 maxMembers: max(5, members.count),
                 appleID: apple,
@@ -506,6 +495,149 @@ enum SmartParser {
                 updatedAt: Date()
             )
         }
+    }
+
+    static func parseAppleIDInput(_ text: String) -> (appleID: FamilyAppleID, groupNameHint: String)? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        let lines = trimmed.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !lines.isEmpty else { return nil }
+
+        // Multi-line unified format ("邮箱：...\n密码：...\n朋友：...")
+        if lines.count > 1,
+           lines.dropFirst().contains(where: { matches($0, pattern: #"^(?:密码|朋友|工作|父母|密保|出生|生日|国家|地区|备注)\s*[:：=]"#) }) {
+            guard let rec = parseAccounts(from: trimmed).first?.record else { return nil }
+            let apple = FamilyAppleID(
+                email: rec.email,
+                password: rec.password,
+                securityQuestions: rec.securityQuestions,
+                birthday: rec.birthday,
+                region: rec.region,
+                notes: rec.notes
+            )
+            return (apple, "")
+        }
+
+        let row = splitRowAndRightColumn(lines[0])
+        guard let rec = parseSingleLine(row.left)?.record else { return nil }
+        let apple = FamilyAppleID(
+            email: rec.email,
+            password: rec.password,
+            securityQuestions: rec.securityQuestions,
+            birthday: rec.birthday,
+            region: rec.region,
+            notes: rec.notes
+        )
+        return (apple, row.right)
+    }
+
+    static func parseMasterInput(_ text: String) -> FamilyMasterAccount? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        let lines = trimmed.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !lines.isEmpty else { return nil }
+
+        if lines.count > 1,
+           lines.dropFirst().contains(where: { matches($0, pattern: #"^(?:密码|口令|2fa|totp|密钥|谷歌身份验证码|辅助邮箱|恢复邮箱|备注)\s*[:：=]"#) }) {
+            guard let rec = parseAccounts(from: trimmed).first?.record else { return nil }
+            return FamilyMasterAccount(
+                email: rec.email,
+                password: rec.password,
+                totpSecret: rec.effectiveTOTPSecret,
+                recoveryEmail: rec.effectiveRecoveryEmail,
+                expiry: "",
+                notes: rec.notes
+            )
+        }
+
+        let row = splitRowAndRightColumn(lines[0])
+        guard let rec = parseSingleLine(row.left)?.record else { return nil }
+        return FamilyMasterAccount(
+            email: rec.email,
+            password: rec.password,
+            totpSecret: rec.effectiveTOTPSecret,
+            recoveryEmail: rec.effectiveRecoveryEmail,
+            expiry: row.right,
+            notes: rec.notes
+        )
+    }
+
+    static func parseSubAccountLines(from text: String) -> [FamilyMember] {
+        let lines = text.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        var members: [FamilyMember] = []
+        for raw in lines {
+            var left = raw
+            var expiry = ""
+            var extraNote = ""
+
+            if raw.contains("\t") {
+                let cols = raw.components(separatedBy: "\t")
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                left = cols.first ?? ""
+                if cols.count >= 2 {
+                    let second = cols[1]
+                    if ExpiryDateHelper.parse(second).valid || matches(second, pattern: #"^(?:20\d{6}|\d{4}|\d{4}[\/\-\.]\d{1,2}[\/\-\.]\d{1,2})$"#) {
+                        expiry = second
+                        if cols.count >= 3 {
+                            extraNote = cols.dropFirst(2).joined(separator: " ")
+                        }
+                    } else {
+                        extraNote = cols.dropFirst().joined(separator: " ")
+                    }
+                }
+            } else {
+                // Support "email 1207 客户备注" as well as "email 1207"
+                let threePartPattern = #"^(.+?)\s+((?:20\d{6})|(?:\d{4})|(?:\d{4}[\/\-\.]\d{1,2}[\/\-\.]\d{1,2}))\s+(.+)$"#
+                if let p1 = firstMatch(raw, pattern: threePartPattern, group: 1),
+                   let p2 = firstMatch(raw, pattern: threePartPattern, group: 2),
+                   let p3 = firstMatch(raw, pattern: threePartPattern, group: 3),
+                   matches(p1, pattern: emailExtractPattern) {
+                    left = p1.trimmingCharacters(in: .whitespacesAndNewlines)
+                    expiry = p2.trimmingCharacters(in: .whitespacesAndNewlines)
+                    extraNote = p3.trimmingCharacters(in: .whitespacesAndNewlines)
+                } else {
+                    let split = splitRowAndRightColumn(raw)
+                    left = split.left
+                    expiry = split.right
+                }
+            }
+
+            let parsed = parseSingleLine(left)
+            let pm = parsed?.record
+            let email = (pm?.email.isEmpty == false ? pm?.email : nil)
+                ?? firstMatch(left, pattern: emailExtractPattern)
+                ?? ""
+
+            var noteParts: [String] = []
+            if let n = pm?.notes, !n.isEmpty { noteParts.append(n) }
+            if !extraNote.isEmpty { noteParts.append(extraNote) }
+            // Preserve leftover non-password comment tokens when line was "email 客户名"
+            if let rec = pm, !rec.email.isEmpty, expiry.isEmpty, noteParts.isEmpty, !rec.password.isEmpty {
+                // Only treat trailing token as password if line explicitly had delimiter or looked password-like;
+                // keep it in password field regardless.
+            }
+
+            let finalNote = noteParts.joined(separator: " · ")
+            if !email.isEmpty || !expiry.isEmpty {
+                members.append(FamilyMember(
+                    email: email.isEmpty ? left : email,
+                    expiry: expiry,
+                    password: pm?.password ?? "",
+                    note: finalNote
+                ))
+            }
+        }
+        return members
     }
 
     private static func splitByRegex(_ text: String, pattern: String) -> [String] {

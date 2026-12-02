@@ -9,6 +9,12 @@ enum VaultTypeFilter: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+private struct NewFamilyPrefill: Identifiable {
+    let id = UUID()
+    let appleRecord: AccountRecord?
+    let masterRecord: AccountRecord?
+}
+
 struct VaultListView: View {
     @EnvironmentObject private var store: VaultStore
     let onJumpToImport: () -> Void
@@ -18,6 +24,9 @@ struct VaultListView: View {
     @State private var subFilter = "all"
     @State private var selectedRecord: AccountRecord?
     @State private var editingRecord: AccountRecord?
+    @State private var noteEditingRecord: AccountRecord?
+    @State private var assigningRecord: AccountRecord?
+    @State private var newFamilyPrefill: NewFamilyPrefill?
     @State private var showingCreateSheet = false
 
     private var availableSubFilters: [(key: String, label: String)] {
@@ -118,11 +127,15 @@ struct VaultListView: View {
                         emptyStateCard
                     } else {
                         ForEach(filteredRecords) { record in
+                            let usages = store.familyUsageLabels(forEmail: record.email)
                             AccountCardView(
                                 record: record,
+                                familyUsages: usages,
                                 hideSecrets: store.hideSecrets,
                                 onTapCard: { selectedRecord = record },
                                 onTogglePin: { store.togglePin(accountID: record.id) },
+                                onEditNote: { noteEditingRecord = record },
+                                onQuickAssignFamily: { assigningRecord = record },
                                 onCopy: { val, label in store.copy(val, label: label) },
                                 onCopyLiveTOTP: { sec in store.copyLiveTOTP(secret: sec) },
                                 onCopyFormatted: {
@@ -171,11 +184,42 @@ struct VaultListView: View {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
                             editingRecord = latest
                         }
+                    },
+                    onAssignToFamily: { latest in
+                        selectedRecord = nil
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                            assigningRecord = latest
+                        }
                     }
                 )
             }
             .sheet(item: $editingRecord) { rec in
                 AccountEditSheet(existing: rec)
+            }
+            .sheet(item: $noteEditingRecord) { rec in
+                QuickNoteEditSheet(
+                    title: rec.type == .appleID ? "Apple ID 备注" : "邮箱账号备注",
+                    subtitle: rec.email,
+                    initialNote: rec.notes
+                ) { newNote in
+                    store.updateAccountNote(accountID: rec.id, note: newNote)
+                }
+            }
+            .sheet(item: $assigningRecord) { rec in
+                QuickAssignToFamilySheet(record: rec) { picked in
+                    if picked.type == .appleID {
+                        newFamilyPrefill = NewFamilyPrefill(appleRecord: picked, masterRecord: nil)
+                    } else {
+                        newFamilyPrefill = NewFamilyPrefill(appleRecord: nil, masterRecord: picked)
+                    }
+                }
+            }
+            .sheet(item: $newFamilyPrefill) { prefill in
+                FamilyEditSheet(
+                    existing: nil,
+                    prefillAppleRecord: prefill.appleRecord,
+                    prefillMasterRecord: prefill.masterRecord
+                )
             }
             .sheet(isPresented: $showingCreateSheet) {
                 AccountEditSheet(existing: nil)
@@ -217,9 +261,12 @@ struct VaultListView: View {
 
 private struct AccountCardView: View {
     let record: AccountRecord
+    let familyUsages: [String]
     let hideSecrets: Bool
     let onTapCard: () -> Void
     let onTogglePin: () -> Void
+    let onEditNote: () -> Void
+    let onQuickAssignFamily: () -> Void
     let onCopy: (String, String) -> Void
     let onCopyLiveTOTP: (String) -> Void
     let onCopyFormatted: () -> Void
@@ -233,8 +280,8 @@ private struct AccountCardView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            // Clean Top Row (no extra tag clutter)
-            HStack {
+            // Top Row: Type + Status + Quick Family / Note / Pin
+            HStack(spacing: 6) {
                 HStack(spacing: 6) {
                     if record.type == .appleID {
                         let flag = RegionHelper.flag(for: record.region)
@@ -258,6 +305,29 @@ private struct AccountCardView: View {
                 }
 
                 Spacer()
+
+                Button(action: onQuickAssignFamily) {
+                    HStack(spacing: 3) {
+                        Image(systemName: "person.3.fill")
+                            .font(.caption2)
+                        Text("组家庭组")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color.green.opacity(0.14))
+                    .foregroundStyle(.green)
+                    .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+
+                Button(action: onEditNote) {
+                    Image(systemName: record.notes.isEmpty ? "note.text.badge.plus" : "note.text")
+                        .font(.subheadline)
+                        .foregroundStyle(record.notes.isEmpty ? Color.secondary : Color.accentColor)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("编辑备注")
 
                 Button(action: onTogglePin) {
                     Image(systemName: record.pinned ? "star.fill" : "star")
@@ -293,6 +363,45 @@ private struct AccountCardView: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
+            }
+
+            // Family Usage Badge (if already assigned to any family group)
+            if !familyUsages.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(familyUsages, id: \.self) { label in
+                            Text("👥 \(label)")
+                                .font(.caption2.weight(.medium))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color.orange.opacity(0.13))
+                                .foregroundStyle(.orange)
+                                .clipShape(Capsule())
+                        }
+                    }
+                }
+            }
+
+            // Note Strip (visible right on card, tap to quick-edit)
+            if !record.notes.isEmpty {
+                Button(action: onEditNote) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "note.text")
+                            .font(.caption2)
+                            .foregroundStyle(Color.accentColor)
+                        Text(record.notes)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 6)
+                    .background(Color(.tertiarySystemGroupedBackground))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+                .buttonStyle(.plain)
             }
 
             // Apple ID Security Questions quick copy strip

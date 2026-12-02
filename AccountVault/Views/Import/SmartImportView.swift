@@ -445,11 +445,23 @@ struct SmartImportView: View {
 
                 ForEach(Array(parsedFamilies.enumerated()), id: \.element.id) { idx, grp in
                     VStack(alignment: .leading, spacing: 6) {
-                        HStack {
+                        HStack(spacing: 6) {
+                            Menu {
+                                ForEach(FamilyPlanType.allCases) { p in
+                                    Button(p.displayName) {
+                                        if parsedFamilies.indices.contains(idx) {
+                                            parsedFamilies[idx].planType = p
+                                        }
+                                    }
+                                }
+                            } label: {
+                                FamilyPlanBadge(plan: grp.planType)
+                            }
                             Text("组 #\(idx + 1) · \(grp.name)")
                                 .font(.caption.weight(.bold))
+                                .lineLimit(1)
                             Spacer()
-                            Text("\(grp.members.count)/\(max(5, grp.maxMembers)) 子账号")
+                            Text("\(grp.members.count)/\(grp.effectiveMaxSlots) 子账号")
                                 .font(.caption2.weight(.medium))
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 3)

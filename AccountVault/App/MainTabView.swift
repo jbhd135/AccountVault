@@ -53,7 +53,7 @@ struct MainTabView: View {
 
                 SyncSettingsView()
                 .tabItem {
-                    Label("网盘", systemImage: "icloud.fill")
+                    Label("云端", systemImage: store.cloudSession != nil ? "checkmark.icloud.fill" : "icloud.fill")
                 }
                 .tag(MainTab.sync)
             }

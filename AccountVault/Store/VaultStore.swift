@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import CryptoKit
 import LocalAuthentication
 
 enum DuplicateImportStrategy: String, CaseIterable, Identifiable {
@@ -20,24 +21,417 @@ final class VaultStore: ObservableObject {
     @Published var toastMessage: String?
     @Published var boundSyncFileName: String?
 
+    // Cloud Account & Sync State
+    @Published var cloudSession: SupabaseSession?
+    @Published var isOfflineMode: Bool = false
+    @Published var isCloudSyncing: Bool = false
+    @Published var cloudSyncError: String?
+
     private let storage = CryptoVaultStorage()
+    private let cloudService = SupabaseCloudService()
     private let bookmarkKey = "com.accountvault.ios.syncfile.bookmark"
+    private let offlineModeKey = "com.accountvault.ios.auth.offline_mode"
+
+    private var deletedRecordIDs: [String: Date] = [:]
+    private var deletedFamilyGroupIDs: [String: Date] = [:]
+    private var cloudVaultKey: SymmetricKey?
+    private var cloudSaltBase64: String?
     private var toastTask: Task<Void, Never>?
+    private var autoCloudSyncTask: Task<Void, Never>?
 
     init() {
         let db = storage.loadDatabase()
         self.records = db.records.map { $0.sanitized }
         self.familyGroups = db.familyGroups
         self.settings = db.settings
+        self.deletedRecordIDs = db.deletedRecordIDs
+        self.deletedFamilyGroupIDs = db.deletedFamilyGroupIDs
         self.hideSecrets = db.settings.hideSecretsByDefault
         self.isLocked = db.settings.faceIDEnabled
         self.boundSyncFileName = resolveBoundFileDisplayName()
+
+        if let stored = cloudService.loadStoredCredentials() {
+            self.cloudSession = stored.session
+            self.cloudVaultKey = stored.vaultKey
+            self.cloudSaltBase64 = stored.saltBase64
+            self.isOfflineMode = false
+        } else {
+            self.isOfflineMode = UserDefaults.standard.bool(forKey: offlineModeKey)
+        }
     }
 
-    // MARK: - Computed Badges
+    // MARK: - Auth Gate & Cloud Config
+
+    var requiresAuthGate: Bool {
+        cloudSession == nil && !isOfflineMode
+    }
+
+    var activeSupabaseConfig: SupabaseConfig? {
+        let userCfg = SupabaseConfig(url: settings.supabaseURL, anonKey: settings.supabaseAnonKey)
+        if userCfg.isValid {
+            return userCfg
+        }
+        return SupabaseConfig.bundledDefault
+    }
+
+    var hasSupabaseConfig: Bool {
+        activeSupabaseConfig != nil
+    }
+
+    @discardableResult
+    func saveSupabaseConfig(url: String, anonKey: String) -> Bool {
+        let cfg = SupabaseConfig(url: url, anonKey: anonKey)
+        guard cfg.isValid else {
+            showToast("请填写有效的 Supabase Project URL 和 Anon Key")
+            return false
+        }
+        settings.supabaseURL = cfg.normalizedURL
+        settings.supabaseAnonKey = cfg.normalizedAnonKey
+        persist(triggerCloudSync: false)
+        showToast("已保存云端服务器配置")
+        return true
+    }
+
+    @discardableResult
+    func applySupabaseConfigCode(_ raw: String) -> Bool {
+        guard let cfg = SupabaseConfig.decodeConfigCode(raw) else {
+            showToast("配置口令无效，请确认完整复制了 avcfg:// 开头的内容")
+            return false
+        }
+        return saveSupabaseConfig(url: cfg.url, anonKey: cfg.anonKey)
+    }
+
+    func copySupabaseConfigCode() {
+        guard let cfg = activeSupabaseConfig else {
+            showToast("尚未配置 Supabase 服务器")
+            return
+        }
+        let code = cfg.encodeConfigCode()
+        ClipboardHelper.copy(code, clearAfterSeconds: 0)
+        showToast("已复制服务器配置口令（可发给另一台手机一键导入）")
+    }
+
+    func enterOfflineMode() {
+        isOfflineMode = true
+        UserDefaults.standard.set(true, forKey: offlineModeKey)
+        showToast("已进入本地离线模式，随时可在「云端」登录同步")
+    }
+
+    func openCloudLoginGate() {
+        isOfflineMode = false
+        UserDefaults.standard.set(false, forKey: offlineModeKey)
+    }
+
+    func signUpCloud(email: String, password: String) async -> (ok: Bool, message: String) {
+        guard let config = activeSupabaseConfig else {
+            return (false, SupabaseError.invalidConfig.localizedDescription)
+        }
+        let cleanEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanEmail.isEmpty, cleanEmail.contains("@") else {
+            return (false, "请输入有效的邮箱地址")
+        }
+        guard password.count >= 6 else {
+            return (false, "密码至少需要 6 位")
+        }
+
+        isCloudSyncing = true
+        cloudSyncError = nil
+        defer { isCloudSyncing = false }
+
+        do {
+            let result = try await cloudService.signUp(config: config, email: cleanEmail, password: password)
+            switch result {
+            case .authenticated(let session):
+                try await completeAuthenticatedLogin(config: config, session: session, password: password)
+                return (true, "注册并登录成功，数据已加密同步至云端")
+            case .emailConfirmationRequired(let targetEmail):
+                return (true, "注册成功！请先前往 \(targetEmail) 收件箱点击确认链接后再登录（或在 Supabase 后台关闭 Confirm email）")
+            }
+        } catch {
+            let msg = error.localizedDescription
+            cloudSyncError = msg
+            return (false, msg)
+        }
+    }
+
+    func signInCloud(email: String, password: String) async -> (ok: Bool, message: String) {
+        guard let config = activeSupabaseConfig else {
+            return (false, SupabaseError.invalidConfig.localizedDescription)
+        }
+        let cleanEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanEmail.isEmpty, !password.isEmpty else {
+            return (false, "请输入邮箱和密码")
+        }
+
+        isCloudSyncing = true
+        cloudSyncError = nil
+        defer { isCloudSyncing = false }
+
+        do {
+            let session = try await cloudService.signIn(config: config, email: cleanEmail, password: password)
+            try await completeAuthenticatedLogin(config: config, session: session, password: password)
+            return (true, "登录成功，已从云端同步最新数据")
+        } catch {
+            let msg = error.localizedDescription
+            cloudSyncError = msg
+            return (false, msg)
+        }
+    }
+
+    private func completeAuthenticatedLogin(config: SupabaseConfig, session: SupabaseSession, password: String) async throws {
+        let remoteRow = try await cloudService.fetchRemoteVault(config: config, session: session)
+        let localDB = currentDatabaseSnapshot()
+
+        if let row = remoteRow,
+           let saltData = Data(base64Encoded: row.salt),
+           let cipherData = Data(base64Encoded: row.ciphertext) {
+            let derivedKey = try VaultKeyDerivation.deriveKey(password: password, salt: saltData)
+            let remoteDB: VaultDatabase
+            do {
+                remoteDB = try VaultKeyDerivation.decryptDatabase(from: cipherData, using: derivedKey)
+            } catch {
+                throw SupabaseError.vaultPasswordMismatch
+            }
+
+            let merged = VaultMergeEngine.merge(local: localDB, remote: remoteDB)
+            applyDatabaseState(merged)
+            self.cloudSession = session
+            self.cloudVaultKey = derivedKey
+            self.cloudSaltBase64 = row.salt
+            self.isOfflineMode = false
+            UserDefaults.standard.set(false, forKey: offlineModeKey)
+            cloudService.saveStoredCredentials(session: session, vaultKey: derivedKey, saltBase64: row.salt)
+
+            if !databasesContentEqual(merged, remoteDB) {
+                let encrypted = try VaultKeyDerivation.encryptDatabase(merged, using: derivedKey)
+                try await cloudService.upsertRemoteVault(
+                    config: config,
+                    session: session,
+                    saltBase64: row.salt,
+                    ciphertextBase64: encrypted.base64EncodedString(),
+                    updatedAt: Date()
+                )
+            }
+            updateCloudSyncTimestamp(note: "云端同步成功")
+            persist(triggerCloudSync: false)
+            showToast("登录成功（共 \(familyGroups.count) 组家庭组 · \(records.count) 条账号）")
+        } else {
+            // First time uploading this account's encrypted vault
+            let saltData = try VaultKeyDerivation.generateSalt()
+            let saltB64 = saltData.base64EncodedString()
+            let derivedKey = try VaultKeyDerivation.deriveKey(password: password, salt: saltData)
+            let encrypted = try VaultKeyDerivation.encryptDatabase(localDB, using: derivedKey)
+
+            try await cloudService.upsertRemoteVault(
+                config: config,
+                session: session,
+                saltBase64: saltB64,
+                ciphertextBase64: encrypted.base64EncodedString(),
+                updatedAt: Date()
+            )
+
+            self.cloudSession = session
+            self.cloudVaultKey = derivedKey
+            self.cloudSaltBase64 = saltB64
+            self.isOfflineMode = false
+            UserDefaults.standard.set(false, forKey: offlineModeKey)
+            cloudService.saveStoredCredentials(session: session, vaultKey: derivedKey, saltBase64: saltB64)
+            updateCloudSyncTimestamp(note: "已初始化并加密上传云端")
+            persist(triggerCloudSync: false)
+            showToast("云端加密库已建立并同步")
+        }
+    }
+
+    func syncCloudNow(silent: Bool = false) async {
+        guard let config = activeSupabaseConfig,
+              var session = cloudSession,
+              let vaultKey = cloudVaultKey,
+              let saltB64 = cloudSaltBase64 else {
+            if !silent {
+                showToast("请先登录云端账号")
+            }
+            return
+        }
+        guard !isCloudSyncing else { return }
+
+        isCloudSyncing = true
+        cloudSyncError = nil
+        defer { isCloudSyncing = false }
+
+        do {
+            if session.isExpiringSoon {
+                session = try await cloudService.refreshSession(config: config, refreshToken: session.refreshToken)
+                self.cloudSession = session
+                cloudService.saveStoredCredentials(session: session, vaultKey: vaultKey, saltBase64: saltB64)
+            }
+
+            let localDB = currentDatabaseSnapshot()
+            let remoteRow = try await cloudService.fetchRemoteVault(config: config, session: session)
+
+            if let row = remoteRow,
+               let cipherData = Data(base64Encoded: row.ciphertext) {
+                guard row.salt == saltB64 else {
+                    throw SupabaseError.vaultPasswordMismatch
+                }
+                let remoteDB: VaultDatabase
+                do {
+                    remoteDB = try VaultKeyDerivation.decryptDatabase(from: cipherData, using: vaultKey)
+                } catch {
+                    throw SupabaseError.vaultPasswordMismatch
+                }
+
+                let merged = VaultMergeEngine.merge(local: localDB, remote: remoteDB)
+                let localChanged = !databasesContentEqual(localDB, merged)
+                let remoteNeedsUpdate = !databasesContentEqual(remoteDB, merged)
+
+                if localChanged {
+                    applyDatabaseState(merged)
+                }
+                if remoteNeedsUpdate {
+                    let encrypted = try VaultKeyDerivation.encryptDatabase(merged, using: vaultKey)
+                    try await cloudService.upsertRemoteVault(
+                        config: config,
+                        session: session,
+                        saltBase64: saltB64,
+                        ciphertextBase64: encrypted.base64EncodedString(),
+                        updatedAt: Date()
+                    )
+                }
+                updateCloudSyncTimestamp(note: remoteNeedsUpdate ? "已上传并合并最新数据" : "已是云端最新")
+                persist(triggerCloudSync: false)
+                if !silent {
+                    showToast("云端同步完成（\(familyGroups.count) 组家庭组 · \(records.count) 条账号）")
+                }
+            } else {
+                let encrypted = try VaultKeyDerivation.encryptDatabase(localDB, using: vaultKey)
+                try await cloudService.upsertRemoteVault(
+                    config: config,
+                    session: session,
+                    saltBase64: saltB64,
+                    ciphertextBase64: encrypted.base64EncodedString(),
+                    updatedAt: Date()
+                )
+                updateCloudSyncTimestamp(note: "已上传至云端")
+                persist(triggerCloudSync: false)
+                if !silent {
+                    showToast("已上传加密数据至云端")
+                }
+            }
+        } catch let err as SupabaseError {
+            cloudSyncError = err.localizedDescription
+            if case .sessionExpired = err {
+                cloudService.clearStoredCredentials()
+                cloudSession = nil
+                cloudVaultKey = nil
+                cloudSaltBase64 = nil
+                isOfflineMode = false
+                UserDefaults.standard.set(false, forKey: offlineModeKey)
+            }
+            if !silent {
+                showToast(err.localizedDescription)
+            }
+        } catch {
+            cloudSyncError = error.localizedDescription
+            if !silent {
+                showToast("云同步失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    func signOutCloud(clearLocalData: Bool) {
+        let tokenToRevoke = cloudSession?.accessToken
+        let cfg = activeSupabaseConfig
+        if let token = tokenToRevoke, let cfg {
+            Task {
+                await cloudService.signOut(config: cfg, accessToken: token)
+            }
+        }
+
+        autoCloudSyncTask?.cancel()
+        cloudService.clearStoredCredentials()
+        cloudSession = nil
+        cloudVaultKey = nil
+        cloudSaltBase64 = nil
+        cloudSyncError = nil
+        isOfflineMode = false
+        UserDefaults.standard.set(false, forKey: offlineModeKey)
+        settings.lastCloudSyncDescription = "已退出云端账号"
+
+        if clearLocalData {
+            records = []
+            familyGroups = []
+            deletedRecordIDs = [:]
+            deletedFamilyGroupIDs = [:]
+        }
+        persist(triggerCloudSync: false)
+        showToast(clearLocalData ? "已退出账号并清空本机缓存" : "已退出云端账号")
+    }
+
+    private func scheduleAutoCloudSync() {
+        guard cloudSession != nil, settings.cloudSyncAutoEnabled else { return }
+        autoCloudSyncTask?.cancel()
+        autoCloudSyncTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            guard !Task.isCancelled else { return }
+            await self?.syncCloudNow(silent: true)
+        }
+    }
+
+    private func updateCloudSyncTimestamp(note: String) {
+        let df = DateFormatter()
+        df.dateFormat = "HH:mm:ss"
+        settings.lastCloudSyncDescription = "\(df.string(from: Date())) · \(note)"
+    }
+
+    private func databasesContentEqual(_ a: VaultDatabase, _ b: VaultDatabase) -> Bool {
+        a.records == b.records
+            && a.familyGroups == b.familyGroups
+            && a.deletedRecordIDs == b.deletedRecordIDs
+            && a.deletedFamilyGroupIDs == b.deletedFamilyGroupIDs
+    }
+
+    private func applyDatabaseState(_ db: VaultDatabase) {
+        self.records = db.records.map { $0.sanitized }
+        self.familyGroups = db.familyGroups
+        self.deletedRecordIDs = db.deletedRecordIDs
+        self.deletedFamilyGroupIDs = db.deletedFamilyGroupIDs
+    }
+
+    func currentDatabaseSnapshot() -> VaultDatabase {
+        VaultDatabase(
+            version: 2,
+            records: records.map { $0.sanitized },
+            familyGroups: familyGroups,
+            settings: settings,
+            deletedRecordIDs: deletedRecordIDs,
+            deletedFamilyGroupIDs: deletedFamilyGroupIDs,
+            modifiedAt: Date()
+        )
+    }
+
+    // MARK: - Computed Badges & Cross-Reference Helpers
 
     var urgentFamilyGroupCount: Int {
         familyGroups.filter { $0.expiryStats.urgent > 0 }.count
+    }
+
+    func familyUsageLabels(forEmail email: String) -> [String] {
+        let target = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !target.isEmpty else { return [] }
+        var hits: [String] = []
+        for g in familyGroups {
+            let groupTitle = "\(g.planType.rawValue) · \(g.name.isEmpty ? "家庭组" : g.name)"
+            if g.appleID.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == target {
+                hits.append("\(groupTitle)（订阅ID）")
+            }
+            if g.masterAccount.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == target {
+                hits.append("\(groupTitle)（主号）")
+            }
+            if g.members.contains(where: { $0.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == target }) {
+                hits.append("\(groupTitle)（子账号）")
+            }
+        }
+        return hits
     }
 
     var totpSources: [(id: String, title: String, subtitle: String, secret: String)] {
@@ -56,7 +450,7 @@ final class VaultStore: ObservableObject {
                 items.append((
                     "fg_\(g.id.uuidString)",
                     g.masterAccount.email,
-                    "家庭组主号 · \(g.name)",
+                    "家庭组主号（\(g.planType.rawValue)） · \(g.name)",
                     sec
                 ))
             }
@@ -67,15 +461,13 @@ final class VaultStore: ObservableObject {
     // MARK: - Persistence & Auto Sync
 
     func persist(triggerCloudSync: Bool = true) {
-        let db = VaultDatabase(
-            version: 1,
-            records: records.map { $0.sanitized },
-            familyGroups: familyGroups,
-            settings: settings
-        )
+        let db = currentDatabaseSnapshot()
         storage.saveDatabase(db)
         if triggerCloudSync && settings.autoSyncEnabled && boundSyncFileName != nil {
             writeToBoundSyncFile(silent: true)
+        }
+        if triggerCloudSync {
+            scheduleAutoCloudSync()
         }
     }
 
@@ -87,7 +479,7 @@ final class VaultStore: ObservableObject {
             toastMessage = message
         }
         toastTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            try? await Task.sleep(nanoseconds: 2_200_000_000)
             guard !Task.isCancelled else { return }
             withAnimation(.easeIn(duration: 0.2)) {
                 self?.toastMessage = nil
@@ -122,6 +514,7 @@ final class VaultStore: ObservableObject {
     func saveAccount(_ record: AccountRecord) {
         var clean = record.sanitized
         clean.updatedAt = Date()
+        deletedRecordIDs.removeValue(forKey: clean.id.uuidString)
         if let idx = records.firstIndex(where: { $0.id == clean.id }) {
             records[idx] = clean
             showToast("已保存修改")
@@ -132,8 +525,17 @@ final class VaultStore: ObservableObject {
         persist()
     }
 
+    func updateAccountNote(accountID: UUID, note: String) {
+        guard let idx = records.firstIndex(where: { $0.id == accountID }) else { return }
+        records[idx].notes = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        records[idx].updatedAt = Date()
+        persist()
+        showToast("已更新账号备注")
+    }
+
     func deleteAccount(id: UUID) {
         records.removeAll { $0.id == id }
+        deletedRecordIDs[id.uuidString] = Date()
         persist()
         showToast("已删除记录")
     }
@@ -167,9 +569,13 @@ final class VaultStore: ObservableObject {
                 case .overwrite:
                     clean.id = records[existingIdx].id
                     clean.pinned = records[existingIdx].pinned
+                    if clean.notes.isEmpty {
+                        clean.notes = records[existingIdx].notes
+                    }
                     if clean.type == .appleID && clean.cooldownEndAt == nil {
                         clean.cooldownEndAt = records[existingIdx].cooldownEndAt
                     }
+                    deletedRecordIDs.removeValue(forKey: clean.id.uuidString)
                     records[existingIdx] = clean
                     updated += 1
                 case .keepBoth:
@@ -178,6 +584,7 @@ final class VaultStore: ObservableObject {
                     added += 1
                 }
             } else {
+                deletedRecordIDs.removeValue(forKey: clean.id.uuidString)
                 records.insert(clean, at: 0)
                 added += 1
             }
@@ -186,12 +593,13 @@ final class VaultStore: ObservableObject {
         return (added, updated, skipped)
     }
 
-    // MARK: - Family Groups CRUD
+    // MARK: - Family Groups CRUD & Quick Assembly
 
     func saveFamilyGroup(_ group: FamilyGroup) {
         var clean = group
         clean.updatedAt = Date()
         clean.masterAccount.totpSecret = TOTPGenerator.normalizeBase32(clean.masterAccount.totpSecret)
+        deletedFamilyGroupIDs.removeValue(forKey: clean.id.uuidString)
         if let idx = familyGroups.firstIndex(where: { $0.id == clean.id }) {
             familyGroups[idx] = clean
             showToast("已更新家庭组")
@@ -204,8 +612,107 @@ final class VaultStore: ObservableObject {
 
     func deleteFamilyGroup(id: UUID) {
         familyGroups.removeAll { $0.id == id }
+        deletedFamilyGroupIDs[id.uuidString] = Date()
         persist()
         showToast("已删除家庭组")
+    }
+
+    func updateFamilyGroupNote(groupID: UUID, note: String) {
+        guard let idx = familyGroups.firstIndex(where: { $0.id == groupID }) else { return }
+        familyGroups[idx].notes = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        familyGroups[idx].updatedAt = Date()
+        persist()
+        showToast("已更新家庭组备注")
+    }
+
+    func updateFamilyAppleNote(groupID: UUID, note: String) {
+        guard let idx = familyGroups.firstIndex(where: { $0.id == groupID }) else { return }
+        familyGroups[idx].appleID.notes = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        familyGroups[idx].updatedAt = Date()
+        persist()
+        showToast("已更新 Apple ID 备注")
+    }
+
+    func updateFamilyMasterNote(groupID: UUID, note: String) {
+        guard let idx = familyGroups.firstIndex(where: { $0.id == groupID }) else { return }
+        familyGroups[idx].masterAccount.notes = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        familyGroups[idx].updatedAt = Date()
+        persist()
+        showToast("已更新主账号备注")
+    }
+
+    func updateFamilyMemberNote(groupID: UUID, memberIndex: Int, note: String) {
+        guard let gIdx = familyGroups.firstIndex(where: { $0.id == groupID }),
+              familyGroups[gIdx].members.indices.contains(memberIndex) else { return }
+        familyGroups[gIdx].members[memberIndex].note = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        familyGroups[gIdx].updatedAt = Date()
+        persist()
+        showToast("已更新子账号备注")
+    }
+
+    func assignAccountAsFamilyAppleID(_ record: AccountRecord, toGroupID groupID: UUID) {
+        guard let idx = familyGroups.firstIndex(where: { $0.id == groupID }) else { return }
+        familyGroups[idx].appleID = FamilyAppleID(
+            email: record.email,
+            password: record.password,
+            securityQuestions: record.securityQuestions,
+            birthday: record.birthday,
+            region: record.region,
+            cooldownEndAt: record.cooldownEndAt ?? familyGroups[idx].appleID.cooldownEndAt,
+            notes: record.notes
+        )
+        familyGroups[idx].updatedAt = Date()
+        persist()
+        showToast("已设为「\(familyGroups[idx].name)」的订阅 Apple ID")
+    }
+
+    func assignAccountAsFamilyMaster(_ record: AccountRecord, toGroupID groupID: UUID, expiry: String = "") {
+        guard let idx = familyGroups.firstIndex(where: { $0.id == groupID }) else { return }
+        let finalExpiry = expiry.trimmingCharacters(in: .whitespacesAndNewlines)
+        familyGroups[idx].masterAccount = FamilyMasterAccount(
+            email: record.email,
+            password: record.password,
+            totpSecret: record.effectiveTOTPSecret,
+            recoveryEmail: record.effectiveRecoveryEmail,
+            expiry: finalExpiry.isEmpty ? familyGroups[idx].masterAccount.expiry : finalExpiry,
+            notes: record.notes
+        )
+        familyGroups[idx].updatedAt = Date()
+        persist()
+        showToast("已设为「\(familyGroups[idx].name)」的会员主账号")
+    }
+
+    func assignAccountAsFamilyMember(_ record: AccountRecord, toGroupID groupID: UUID, expiry: String = "", note: String = "") {
+        guard let idx = familyGroups.firstIndex(where: { $0.id == groupID }) else { return }
+        let cleanNote = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        let member = FamilyMember(
+            email: record.email,
+            expiry: expiry.trimmingCharacters(in: .whitespacesAndNewlines),
+            password: record.password,
+            note: cleanNote.isEmpty ? record.notes : cleanNote
+        )
+        quickAddSubAccountsToFamily(groupID: groupID, members: [member])
+    }
+
+    func quickAddSubAccountsToFamily(groupID: UUID, members incoming: [FamilyMember]) {
+        guard let idx = familyGroups.firstIndex(where: { $0.id == groupID }), !incoming.isEmpty else { return }
+        var addedCount = 0
+        for m in incoming {
+            let em = m.email.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !em.isEmpty else { continue }
+            if let emptySlotIdx = familyGroups[idx].members.firstIndex(where: { $0.email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
+                familyGroups[idx].members[emptySlotIdx] = m
+            } else {
+                familyGroups[idx].members.append(m)
+            }
+            addedCount += 1
+        }
+        if familyGroups[idx].members.count > familyGroups[idx].maxMembers {
+            familyGroups[idx].maxMembers = familyGroups[idx].members.count
+        }
+        familyGroups[idx].updatedAt = Date()
+        persist()
+        showToast("已加入 \(addedCount) 个子账号到「\(familyGroups[idx].name)」")
     }
 
     func removeFamilyMember(groupID: UUID, memberIndex: Int) {
@@ -291,14 +798,40 @@ final class VaultStore: ObservableObject {
                 if g.appleID.cooldownEndAt == nil {
                     g.appleID.cooldownEndAt = familyGroups[existingIdx].appleID.cooldownEndAt
                 }
+                if g.notes.isEmpty {
+                    g.notes = familyGroups[existingIdx].notes
+                }
+                deletedFamilyGroupIDs.removeValue(forKey: g.id.uuidString)
                 familyGroups[existingIdx] = g
             } else {
+                deletedFamilyGroupIDs.removeValue(forKey: g.id.uuidString)
                 familyGroups.insert(g, at: 0)
             }
             added += 1
         }
         persist()
         return added
+    }
+
+    // MARK: - Full Backup Export / Restore (Upgrade & Device Migration)
+
+    func exportFullBackupData(password: String?) throws -> Data {
+        try VaultBackupCodec.exportBackup(database: currentDatabaseSnapshot(), password: password)
+    }
+
+    func restoreFromBackupDatabase(_ incoming: VaultDatabase, replaceExisting: Bool) {
+        if replaceExisting {
+            self.records = incoming.records.map { $0.sanitized }
+            self.familyGroups = incoming.familyGroups
+            self.deletedRecordIDs = incoming.deletedRecordIDs
+            self.deletedFamilyGroupIDs = incoming.deletedFamilyGroupIDs
+            persist()
+            showToast("已覆盖恢复：家庭组 \(familyGroups.count) 组 · 账号 \(records.count) 条")
+        } else {
+            let accRes = incoming.records.isEmpty ? (0, 0, 0) : importAccounts(incoming.records, strategy: .overwrite)
+            let fgCount = incoming.familyGroups.isEmpty ? 0 : importFamilyGroups(incoming.familyGroups)
+            showToast("已合并恢复：家庭组 \(fgCount) 组 · 账号新增 \(accRes.0) / 更新 \(accRes.1) 条")
+        }
     }
 
     // MARK: - Files App Cloud Drive Sync (Zero Special Entitlements)
@@ -317,7 +850,6 @@ final class VaultStore: ObservableObject {
                 settings.syncFormat = .xlsx
             }
 
-            // Pull & merge existing content if non-empty
             if let existingData = try? Data(contentsOf: url), !existingData.isEmpty {
                 if let imported = try? ExcelCodec.importFile(data: existingData, fileExtension: url.pathExtension) {
                     if !imported.records.isEmpty {
@@ -329,7 +861,6 @@ final class VaultStore: ObservableObject {
                 }
             }
 
-            // Write back merged latest workbook
             let outData = buildCurrentSyncData()
             try outData.write(to: url, options: .atomic)
             updateSyncTimestamp(note: "已绑定并双向同步")
@@ -510,6 +1041,7 @@ final class VaultStore: ObservableObject {
 
         let sampleGroup = FamilyGroup(
             name: "5x长期续费1221（演示）",
+            planType: .fiveX,
             renewalDate: "1221",
             maxMembers: 5,
             appleID: FamilyAppleID(
@@ -521,22 +1053,24 @@ final class VaultStore: ObservableObject {
                     SecurityQuestion(label: "父母", answer: "Ankara")
                 ],
                 birthday: "1990/6/2",
-                region: "土耳其"
+                region: "土耳其",
+                notes: "土区礼品卡自动续费"
             ),
             masterAccount: FamilyMasterAccount(
                 email: "demo.master@example.com",
                 password: "MasterPass#88",
                 totpSecret: "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP",
                 recoveryEmail: "",
-                expiry: "1213"
+                expiry: "1213",
+                notes: "家庭组管理员主号"
             ),
             members: [
-                FamilyMember(email: "demo.member1@example.com", expiry: "1207"),
+                FamilyMember(email: "demo.member1@example.com", expiry: "1207", note: "客户A·已续费"),
                 FamilyMember(email: "demo.member2@example.com", expiry: "1207"),
                 FamilyMember(email: "demo.member3@example.com", expiry: "1225"),
                 FamilyMember(email: "demo.member4@example.com", expiry: "20270313")
             ],
-            notes: "演示剩 1 空车位",
+            notes: "演示剩 1 空车位，每月 21 号统一对账",
             pinned: true
         )
 

@@ -9,7 +9,7 @@ extension UTType {
 
 struct ExportBinaryDocument: FileDocument {
     static var readableContentTypes: [UTType] {
-        [.xlsxSpreadsheet, .commaSeparatedText, .plainText, .data]
+        [.xlsxSpreadsheet, .commaSeparatedText, .plainText, .json, .data]
     }
 
     var data: Data
@@ -47,6 +47,29 @@ struct FilterChipButton: View {
                 )
         }
         .buttonStyle(.plain)
+    }
+}
+
+struct FamilyPlanBadge: View {
+    let plan: FamilyPlanType
+
+    private var color: Color {
+        switch plan {
+        case .fiveX: return .blue
+        case .twentyX: return .purple
+        case .pro: return .orange
+        }
+    }
+
+    var body: some View {
+        Text(plan.displayName)
+            .font(.caption2.weight(.bold))
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(color.opacity(0.16))
+            .foregroundStyle(color)
+            .clipShape(Capsule())
+            .fixedSize(horizontal: true, vertical: false)
     }
 }
 
