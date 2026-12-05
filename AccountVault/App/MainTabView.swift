@@ -12,23 +12,42 @@ struct MainTabView: View {
     @EnvironmentObject private var store: VaultStore
     @State private var selectedTab: MainTab = .vault
     @State private var preferredImportMode: ImportTabMode = .standard
+    @State private var focusedFamilyGroupID: UUID?
+    @State private var focusedFamilyEmail: String?
+    @State private var focusedVaultEmail: String?
 
     var body: some View {
         ZStack(alignment: .bottom) {
             TabView(selection: $selectedTab) {
-                VaultListView(onJumpToImport: {
-                    preferredImportMode = .standard
-                    selectedTab = .smartImport
-                })
+                VaultListView(
+                    externalFocusEmail: $focusedVaultEmail,
+                    onOpenFamilyGroup: { groupID, email in
+                        focusedFamilyGroupID = groupID
+                        focusedFamilyEmail = email
+                        selectedTab = .family
+                    },
+                    onJumpToImport: {
+                        preferredImportMode = .standard
+                        selectedTab = .smartImport
+                    }
+                )
                 .tabItem {
                     Label("账号库", systemImage: "tray.full.fill")
                 }
                 .tag(MainTab.vault)
 
-                FamilyListView(onJumpToFamilyImport: {
-                    preferredImportMode = .family
-                    selectedTab = .smartImport
-                })
+                FamilyListView(
+                    focusedGroupID: $focusedFamilyGroupID,
+                    focusedEmail: $focusedFamilyEmail,
+                    onOpenVaultEmail: { email in
+                        focusedVaultEmail = email
+                        selectedTab = .vault
+                    },
+                    onJumpToFamilyImport: {
+                        preferredImportMode = .family
+                        selectedTab = .smartImport
+                    }
+                )
                 .tabItem {
                     Label("家庭组", systemImage: "person.3.fill")
                 }

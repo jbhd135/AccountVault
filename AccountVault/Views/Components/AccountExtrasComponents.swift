@@ -1,0 +1,505 @@
+import SwiftUI
+import UIKit
+
+extension SubscribedApp {
+    /// 每个 App 专属语义色，在 Apple ID 侧与邮箱侧保持一致
+    var brandColor: Color {
+        switch self {
+        case .googleCalendar: return .teal
+        case .notebookLM: return .purple
+        case .googlePhotos: return .orange
+        case .googleOne: return .cyan
+        case .googleMaps: return .mint
+        case .gmail: return .red
+        case .google: return .blue
+        case .gemini: return .indigo
+        case .googleDrive: return .green
+        }
+    }
+}
+
+/// 统一渲染来自 Assets.xcassets 的真实 App 图标（若资源缺失则回退到 SF Symbol）
+struct SubscribedAppIconView: View {
+    let app: SubscribedApp
+    var size: CGFloat = 24
+    var cornerRadius: CGFloat? = nil
+    var showSubtleBorder: Bool = true
+
+    private var effectiveRadius: CGFloat {
+        cornerRadius ?? (size * 0.27)
+    }
+
+    var body: some View {
+        Group {
+            if UIImage(named: app.assetName) != nil {
+                Image(app.assetName)
+                    .resizable()
+                    .interpolation(.high)
+                    .scaledToFill()
+                    .frame(width: size, height: size)
+                    .background(Color.white)
+            } else {
+                Image(systemName: app.symbolName)
+                    .font(.system(size: size * 0.5, weight: .semibold))
+                    .frame(width: size, height: size)
+                    .background(app.brandColor.opacity(0.14))
+                    .foregroundStyle(app.brandColor)
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: effectiveRadius, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: effectiveRadius, style: .continuous)
+                .stroke(showSubtleBorder ? Color(.separator).opacity(0.32) : Color.clear, lineWidth: 0.5)
+        )
+    }
+}
+
+/// 展示 Apple ID 订阅的 App 纯图标方框（关联邮箱后高亮边框并在右下角显示圆点，传入 onTapApp 时支持点击关联）
+struct SubscribedAppChipsView: View {
+    let apps: [SubscribedApp]
+    var appEmails: [String: String] = [:]
+    var onTapApp: ((SubscribedApp) -> Void)? = nil
+
+    var body: some View {
+        let normalized = SubscribedApp.normalized(apps)
+        if !normalized.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(normalized) { app in
+                        let linkedEmail = appEmails[app.rawValue]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        if let onTapApp {
+                            Button {
+                                onTapApp(app)
+                            } label: {
+                                chipLabel(app: app, linkedEmail: linkedEmail)
+                            }
+                            .buttonStyle(.plain)
+                        } else {
+                            chipLabel(app: app, linkedEmail: linkedEmail)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func chipLabel(app: SubscribedApp, linkedEmail: String) -> some View {
+        let tint = app.brandColor
+        let isLinked = !linkedEmail.isEmpty
+
+        return SubscribedAppIconView(app: app, size: 24, cornerRadius: 6.5, showSubtleBorder: !isLinked)
+            .shadow(color: Color.black.opacity(0.08), radius: 1.5, x: 0, y: 0.5)
+            .overlay(
+                RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                    .stroke(isLinked ? tint.opacity(0.8) : Color.clear, lineWidth: 1.3)
+            )
+            .overlay(alignment: .bottomTrailing) {
+                if isLinked {
+                    Circle()
+                        .fill(tint)
+                        .frame(width: 6.5, height: 6.5)
+                        .overlay(
+                            Circle()
+                                .stroke(Color(.systemBackground), lineWidth: 1)
+                        )
+                        .offset(x: 1.5, y: 1.5)
+                }
+            }
+            .padding(1.5)
+            .accessibilityLabel(isLinked ? "\(app.rawValue)，已关联 \(linkedEmail)" : app.rawValue)
+    }
+}
+
+/// 邮箱卡片上展示的「已订阅 App」真实图标方框（点击可定位来源 Apple ID）
+struct EmailSubscribedAppsView: View {
+    let subscriptions: [EmailAppSubscription]
+    var onTapSubscription: ((EmailAppSubscription) -> Void)? = nil
+
+    var body: some View {
+        if !subscriptions.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 5) {
+                    ForEach(subscriptions) { sub in
+                        let content = SubscribedAppIconView(app: sub.app, size: 22, cornerRadius: 6)
+                            .shadow(color: Color.black.opacity(0.08), radius: 1.2, x: 0, y: 0.5)
+
+                        if let onTapSubscription {
+                            Button {
+                                onTapSubscription(sub)
+                            } label: {
+                                content
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("\(sub.app.rawValue)，来自 Apple ID \(sub.appleIDEmail)")
+                        } else {
+                            content
+                                .accessibilityLabel("\(sub.app.rawValue)，来自 Apple ID \(sub.appleIDEmail)")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 家庭组树主号 / 子账号行上的极紧凑真实 App 图标条（不挤占邮箱宽度）
+struct EmailAppIconStrip: View {
+    let subscriptions: [EmailAppSubscription]
+    var onTapSubscription: ((EmailAppSubscription) -> Void)? = nil
+
+    var body: some View {
+        if !subscriptions.isEmpty {
+            HStack(spacing: 3) {
+                ForEach(subscriptions) { sub in
+                    let icon = SubscribedAppIconView(app: sub.app, size: 18, cornerRadius: 4.5)
+                        .shadow(color: Color.black.opacity(0.06), radius: 1, x: 0, y: 0.5)
+
+                    if let onTapSubscription {
+                        Button {
+                            onTapSubscription(sub)
+                        } label: {
+                            icon
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("\(sub.app.rawValue)（来自 \(sub.appleIDEmail)）")
+                    } else {
+                        icon
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 家庭组内用于标识「唯一订阅会员号」的真实 App 图标（暖金高亮边框；若未选 App 则回退皇冠徽章）
+struct FamilySubscriberIconView: View {
+    let app: SubscribedApp?
+    var size: CGFloat = 19
+
+    var body: some View {
+        if let app {
+            SubscribedAppIconView(app: app, size: size, cornerRadius: size * 0.27, showSubtleBorder: false)
+                .shadow(color: Color.black.opacity(0.08), radius: 1.2, x: 0, y: 0.5)
+                .overlay(
+                    RoundedRectangle(cornerRadius: size * 0.27, style: .continuous)
+                        .stroke(Color.orange.opacity(0.75), lineWidth: 1.1)
+                )
+                .accessibilityLabel("订阅会员号 · \(app.rawValue)")
+        } else {
+            SubscriberMemberBadge(size: size)
+        }
+    }
+}
+
+/// 订阅 App 单选网格（3×3 九宫格，家庭组专用：有且仅选 1 个，再次点击可取消）
+struct SingleSubscribedAppPicker: View {
+    @Binding var selection: SubscribedApp?
+
+    private let columns = Array(repeating: GridItem(.flexible(), spacing: 8), count: 3)
+
+    var body: some View {
+        LazyVGrid(columns: columns, alignment: .leading, spacing: 8) {
+            ForEach(SubscribedApp.allCases) { app in
+                let isSelected = selection == app
+                let tint = app.brandColor
+                Button {
+                    selection = isSelected ? nil : app
+                } label: {
+                    HStack(spacing: 5) {
+                        SubscribedAppIconView(app: app, size: 22, cornerRadius: 5.5)
+                        Text(app.rawValue)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.72)
+                        Spacer(minLength: 0)
+                        if isSelected {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(tint)
+                        }
+                    }
+                    .font(.caption.weight(isSelected ? .semibold : .regular))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(isSelected ? tint.opacity(0.14) : Color(.tertiarySystemGroupedBackground))
+                    .foregroundStyle(isSelected ? tint : Color.primary)
+                    .clipShape(RoundedRectangle(cornerRadius: 9))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 9)
+                            .stroke(isSelected ? tint.opacity(0.55) : Color(.separator).opacity(0.25), lineWidth: isSelected ? 1 : 0.7)
+                    )
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+            }
+        }
+    }
+}
+
+/// 订阅 App 多选网格（3×3 九宫格，编辑弹窗复用）
+struct SubscribedAppPicker: View {
+    @Binding var selection: [SubscribedApp]
+
+    private let columns = Array(repeating: GridItem(.flexible(), spacing: 8), count: 3)
+
+    var body: some View {
+        LazyVGrid(columns: columns, alignment: .leading, spacing: 8) {
+            ForEach(SubscribedApp.allCases) { app in
+                let isSelected = selection.contains(app)
+                let tint = app.brandColor
+                Button {
+                    var next = selection
+                    if let idx = next.firstIndex(of: app) {
+                        next.remove(at: idx)
+                    } else {
+                        next.append(app)
+                    }
+                    selection = SubscribedApp.normalized(next)
+                } label: {
+                    HStack(spacing: 5) {
+                        SubscribedAppIconView(app: app, size: 22, cornerRadius: 5.5)
+                        Text(app.rawValue)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.72)
+                        Spacer(minLength: 0)
+                        if isSelected {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(tint)
+                        }
+                    }
+                    .font(.caption.weight(isSelected ? .semibold : .regular))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(isSelected ? tint.opacity(0.14) : Color(.tertiarySystemGroupedBackground))
+                    .foregroundStyle(isSelected ? tint : Color.primary)
+                    .clipShape(RoundedRectangle(cornerRadius: 9))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 9)
+                            .stroke(isSelected ? tint.opacity(0.55) : Color(.separator).opacity(0.25), lineWidth: isSelected ? 1 : 0.7)
+                    )
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+            }
+        }
+    }
+}
+
+/// 点击 Apple ID 上已订阅 App 弹出的「关联订阅邮箱」Sheet
+struct AppEmailLinkSheet: View {
+    @EnvironmentObject private var store: VaultStore
+    @Environment(\.dismiss) private var dismiss
+
+    let appleIDEmail: String
+    let app: SubscribedApp
+    let currentLinkedEmail: String?
+    let onSelectEmail: (String?) -> Void
+    let onJumpToEmail: (String) -> Void
+
+    @State private var searchText = ""
+    @State private var manualEmail = ""
+
+    private var cleanCurrent: String {
+        currentLinkedEmail?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    private var filteredCandidates: [(email: String, subtitle: String)] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let all = store.allLinkableEmailCandidates
+        guard !q.isEmpty else { return all }
+        return all.filter {
+            $0.email.lowercased().contains(q) || $0.subtitle.lowercased().contains(q)
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    HStack(spacing: 10) {
+                        SubscribedAppIconView(app: app, size: 38, cornerRadius: 9.5)
+                            .shadow(color: Color.black.opacity(0.08), radius: 2, x: 0, y: 1)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(app.rawValue)
+                                .font(.subheadline.weight(.bold))
+                            Text(appleIDEmail.isEmpty ? "订阅 Apple ID" : "订阅自 \(appleIDEmail)")
+                                .font(.system(.caption, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                    }
+                }
+
+                if !cleanCurrent.isEmpty {
+                    Section("当前已关联邮箱") {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(cleanCurrent)
+                                .font(.system(.subheadline, design: .monospaced).weight(.semibold))
+                            HStack(spacing: 10) {
+                                Button {
+                                    let target = cleanCurrent
+                                    dismiss()
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                                        onJumpToEmail(target)
+                                    }
+                                } label: {
+                                    Label("定位此邮箱", systemImage: "arrow.up.forward.app")
+                                        .font(.caption.weight(.semibold))
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 7)
+                                }
+                                .buttonStyle(.borderedProminent)
+
+                                Button(role: .destructive) {
+                                    onSelectEmail(nil)
+                                    dismiss()
+                                } label: {
+                                    Label("解除关联", systemImage: "link.badge.plus")
+                                        .font(.caption.weight(.semibold))
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 7)
+                                }
+                                .buttonStyle(.bordered)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+
+                Section("手动输入邮箱") {
+                    HStack(spacing: 8) {
+                        TextField("输入要关联的邮箱地址...", text: $manualEmail)
+                            .font(.system(.subheadline, design: .monospaced))
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .keyboardType(.emailAddress)
+                        Button("关联") {
+                            let clean = manualEmail.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !clean.isEmpty else { return }
+                            onSelectEmail(clean)
+                            dismiss()
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .disabled(manualEmail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+
+                Section("从现有邮箱选择（\(filteredCandidates.count)）") {
+                    if filteredCandidates.isEmpty {
+                        Text(store.allLinkableEmailCandidates.isEmpty ? "暂无可选邮箱，请在上方手动输入" : "未找到匹配的邮箱")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(filteredCandidates, id: \.email) { item in
+                            let isCurrent = !cleanCurrent.isEmpty
+                                && FamilyHierarchyIndex.normalizedEmailKey(item.email) == FamilyHierarchyIndex.normalizedEmailKey(cleanCurrent)
+                            Button {
+                                onSelectEmail(item.email)
+                                dismiss()
+                            } label: {
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(item.email)
+                                            .font(.system(.subheadline, design: .monospaced).weight(.medium))
+                                            .foregroundStyle(.primary)
+                                        Text(item.subtitle)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    if isCurrent {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .foregroundStyle(app.brandColor)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .searchable(text: $searchText, prompt: "筛选邮箱或所属家庭组...")
+            .navigationTitle("关联订阅邮箱")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+        }
+    }
+}
+
+/// Apple ID 剩余金额胶囊
+struct BalancePill: View {
+    let text: String
+
+    var body: some View {
+        HStack(spacing: 3) {
+            Image(systemName: "creditcard.fill")
+                .imageScale(.small)
+            Text("余额 \(text)")
+        }
+        .font(.caption2.monospacedDigit().weight(.semibold))
+        .padding(.horizontal, 7)
+        .padding(.vertical, 3)
+        .background(Color.teal.opacity(0.14))
+        .foregroundStyle(Color.teal)
+        .clipShape(Capsule())
+        .fixedSize(horizontal: true, vertical: false)
+    }
+}
+
+/// 剩余金额输入行（币种留空按地区推断）
+struct BalanceEditorRow: View {
+    @Binding var amount: String
+    @Binding var currency: String
+    let region: String
+
+    var body: some View {
+        let inferred = RegionHelper.currencySymbol(for: region)
+        HStack(spacing: 8) {
+            TextField(inferred.isEmpty ? "币种" : inferred, text: $currency)
+                .multilineTextAlignment(.center)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .frame(width: 64)
+            Divider()
+            TextField("剩余金额（如 125.50）", text: $amount)
+                .font(.system(.subheadline, design: .monospaced))
+                .keyboardType(.decimalPad)
+        }
+    }
+}
+
+/// 邮箱销售状态与订阅方式胶囊
+struct EmailSalePills: View {
+    let sale: EmailSaleStatus
+    let method: EmailSubscriptionMethod
+
+    var body: some View {
+        let saleTint: Color = sale == .sold ? .pink : .secondary
+        Text(sale.rawValue)
+            .font(.caption2.weight(.semibold))
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(saleTint.opacity(sale == .sold ? 0.14 : 0.10))
+            .foregroundStyle(saleTint)
+            .clipShape(Capsule())
+            .fixedSize(horizontal: true, vertical: false)
+
+        if method != .unset {
+            let methodTint: Color = method == .card ? .purple : .blue
+            Text(method.rawValue)
+                .font(.caption2.weight(.semibold))
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(methodTint.opacity(0.14))
+                .foregroundStyle(methodTint)
+                .clipShape(Capsule())
+                .fixedSize(horizontal: true, vertical: false)
+        }
+    }
+}

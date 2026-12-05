@@ -48,6 +48,41 @@ enum RegionHelper {
         return region.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "" : "🌐"
     }
 
+    static let currencyByRegionName: [String: String] = [
+        "土耳其": "₺", "美国": "$", "日本": "¥", "香港": "HK$", "台湾": "NT$",
+        "中国": "¥", "英国": "£", "新加坡": "S$", "尼日利亚": "₦", "印度": "₹",
+        "加拿大": "C$", "澳大利亚": "A$", "韩国": "₩", "德国": "€", "法国": "€",
+        "马来西亚": "RM", "巴西": "R$", "阿根廷": "ARS$", "越南": "₫", "菲律宾": "₱",
+        "泰国": "฿", "印度尼西亚": "Rp"
+    ]
+
+    static func currencySymbol(for region: String) -> String {
+        guard let hit = match(region) else { return "" }
+        return currencyByRegionName[hit.name] ?? ""
+    }
+
+    /// 去空格/全角；只有逗号时视为小数点；同时有逗号和点时逗号视为千分位；只保留数字 . -
+    static func normalizeAmount(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: " ", with: "")
+            .replacingOccurrences(of: "，", with: ",")
+            .replacingOccurrences(of: "。", with: ".")
+        if s.contains(",") && s.contains(".") {
+            s = s.replacingOccurrences(of: ",", with: "")
+        } else {
+            s = s.replacingOccurrences(of: ",", with: ".")
+        }
+        return String(s.filter { $0.isNumber || $0 == "." || $0 == "-" })
+    }
+
+    /// "₺125.50"；金额为空返回 nil；币种为空按地区推断
+    static func formatBalance(_ amount: String, currency: String, region: String) -> String? {
+        let a = amount.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !a.isEmpty else { return nil }
+        let manual = currency.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (manual.isEmpty ? currencySymbol(for: region) : manual) + a
+    }
+
     static func emailProvider(for email: String) -> String {
         let parts = email.split(separator: "@")
         guard parts.count == 2 else { return "邮箱" }
@@ -189,6 +224,13 @@ enum Cooldown72hHelper {
 
     static func newTargetDate(from now: Date = Date()) -> Date {
         now.addingTimeInterval(durationSeconds)
+    }
+
+    /// 计时中以解锁时间为基准，已开放/未开启以现在为基准；结果最多距现在 72h
+    static func adjusted(endAt: Date?, byHours hours: Int, now: Date = Date()) -> Date {
+        let base = max(endAt ?? now, now)
+        let target = base.addingTimeInterval(TimeInterval(hours) * 3600)
+        return min(target, now.addingTimeInterval(durationSeconds))
     }
 
     static func evaluate(endAt: Date?, now: Date = Date()) -> Cooldown72hInfo {

@@ -420,4 +420,328 @@ final class AccountVaultTests: XCTestCase {
         XCTAssertEqual(decoded?.anonKey, "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.test")
         XCTAssertNil(SupabaseConfig.decodeConfigCode("invalid-string"))
     }
+
+    func testFamilyUsageHierarchyResolution() {
+        let groupA = FamilyGroup(
+            name: "5x主力1221",
+            planType: .fiveX,
+            appleID: FamilyAppleID(email: "Apple.Root@Example.com", region: "土耳其"),
+            masterAccount: FamilyMasterAccount(email: "Master.Host@Example.com", expiry: "1213"),
+            members: [
+                FamilyMember(email: "Sub.One@Example.com", expiry: "1207"),
+                FamilyMember(email: "Sub.Two@Example.com", expiry: "1225")
+            ]
+        )
+        let groupB = FamilyGroup(
+            name: "Pro备胎组",
+            planType: .pro,
+            appleID: FamilyAppleID(email: "Apple.Root@Example.com", region: "美区"),
+            masterAccount: FamilyMasterAccount(email: "Sub.Two@Example.com", expiry: "0115"),
+            members: []
+        )
+        let groups = [groupA, groupB]
+
+        let rootHits = VaultStore.resolveFamilyUsages(forEmail: "  apple.root@example.com ", in: groups)
+        XCTAssertEqual(rootHits.count, 2)
+        XCTAssertEqual(rootHits[0].groupID, groupA.id)
+        XCTAssertEqual(rootHits[0].role, .appleID)
+        XCTAssertNil(rootHits[0].slotIndex)
+        XCTAssertEqual(rootHits[1].groupID, groupB.id)
+        XCTAssertEqual(rootHits[1].role, .appleID)
+
+        let masterHits = VaultStore.resolveFamilyUsages(forEmail: "master.host@example.com", in: groups)
+        XCTAssertEqual(masterHits.count, 1)
+        XCTAssertEqual(masterHits[0].role, .master)
+        XCTAssertNil(masterHits[0].slotIndex)
+
+        let subTwoHits = VaultStore.resolveFamilyUsages(forEmail: "sub.two@example.com", in: groups)
+        XCTAssertEqual(subTwoHits.count, 2)
+        XCTAssertEqual(subTwoHits[0].role, .member)
+        XCTAssertEqual(subTwoHits[0].slotIndex, 1)
+        XCTAssertEqual(subTwoHits[0].shortRoleLabel, "子#2")
+        XCTAssertEqual(subTwoHits[1].role, .master)
+        XCTAssertNil(subTwoHits[1].slotIndex)
+
+        let unusedHits = VaultStore.resolveFamilyUsages(forEmail: "free.account@example.com", in: groups)
+        XCTAssertTrue(unusedHits.isEmpty)
+    }
+
+    func testFamilyHierarchyIndexIgnoresEmptyEmails() {
+        let group = FamilyGroup(
+            name: "空槽测试",
+            appleID: FamilyAppleID(email: ""),
+            masterAccount: FamilyMasterAccount(email: "  "),
+            members: [FamilyMember(email: ""), FamilyMember(email: "real@example.com")]
+        )
+        let index = FamilyHierarchyIndex.build([group])
+        XCTAssertEqual(index.count, 1)
+        XCTAssertEqual(index["real@example.com"]?.first?.slotIndex, 1)
+        XCTAssertTrue(FamilyHierarchyIndex.resolve(forEmail: "   ", in: [group]).isEmpty)
+    }
+
+    func testExpandedIDCodecRoundTrip() {
+        let ids: Set<UUID> = [UUID(), UUID(), UUID()]
+        let raw = ExpandedIDCodec.encode(ids)
+        XCTAssertEqual(ExpandedIDCodec.decode(raw), ids)
+        XCTAssertTrue(ExpandedIDCodec.decode("").isEmpty)
+        XCTAssertTrue(ExpandedIDCodec.decode("not-a-uuid,,").isEmpty)
+    }
+
+    func testSubscribedAppParsing() {
+        let parsed = SubscribedApp.parseList("gemini、Google One / 相册, notebook, maps, unknown")
+        XCTAssertEqual(parsed, [.notebookLM, .googlePhotos, .googleOne, .googleMaps, .gemini])
+        XCTAssertEqual(SubscribedApp.parseList("google"), [.google])
+        XCTAssertEqual(SubscribedApp.joined([.googleCalendar, .gemini]), "Google 日历、Gemini")
+
+        // 旧名称向后兼容迁移
+        let legacyDecoded = SubscribedApp.decodeLenient(["谷歌云盘", "NotebookLM", "谷歌相册", "Google Calendar", "Google Maps"])
+        XCTAssertEqual(legacyDecoded, [.googleCalendar, .notebookLM, .googlePhotos, .googleMaps, .googleDrive])
+        let legacyMap = SubscribedApp.sanitizeEmailMap(
+            ["谷歌云盘": "host@example.com"],
+            allowedApps: [.googleDrive]
+        )
+        XCTAssertEqual(legacyMap, [SubscribedApp.googleDrive.rawValue: "host@example.com"])
+    }
+
+    func testBalanceFormatting() {
+        XCTAssertEqual(RegionHelper.formatBalance("125.50", currency: "", region: "土耳其"), "₺125.50")
+        XCTAssertEqual(RegionHelper.formatBalance("125.50", currency: "$", region: "土耳其"), "$125.50")
+        XCTAssertNil(RegionHelper.formatBalance("  ", currency: "", region: "美国"))
+        XCTAssertEqual(RegionHelper.normalizeAmount("1,250.50"), "1250.50")
+        XCTAssertEqual(RegionHelper.normalizeAmount("12,5"), "12.5")
+    }
+
+    func testCooldownAdjust() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let end10 = now.addingTimeInterval(10 * 3600)
+        XCTAssertEqual(Cooldown72hHelper.adjusted(endAt: end10, byHours: 1, now: now), now.addingTimeInterval(11 * 3600))
+        XCTAssertEqual(Cooldown72hHelper.adjusted(endAt: end10, byHours: -12, now: now), now.addingTimeInterval(-2 * 3600))
+        XCTAssertEqual(Cooldown72hHelper.adjusted(endAt: nil, byHours: 12, now: now), now.addingTimeInterval(12 * 3600))
+
+        let end71 = now.addingTimeInterval(71 * 3600)
+        XCTAssertEqual(Cooldown72hHelper.adjusted(endAt: end71, byHours: 12, now: now), now.addingTimeInterval(72 * 3600))
+
+        let expired5 = now.addingTimeInterval(-5 * 3600)
+        XCTAssertEqual(Cooldown72hHelper.adjusted(endAt: expired5, byHours: 1, now: now), now.addingTimeInterval(3600))
+    }
+
+    func testLegacyAndUnknownFieldDecoding() throws {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+
+        let legacyJSON = #"{"type":"apple_id","email":"a@b.com","password":"x"}"#.data(using: .utf8)!
+        let legacy = try decoder.decode(AccountRecord.self, from: legacyJSON)
+        XCTAssertTrue(legacy.subscribedApps.isEmpty)
+        XCTAssertEqual(legacy.saleStatus, .unsold)
+        XCTAssertEqual(legacy.subscriptionMethod, .unset)
+
+        let futureJSON = #"{"type":"apple_id","email":"a@b.com","password":"x","subscribedApps":["Gemini","FutureApp"]}"#.data(using: .utf8)!
+        let future = try decoder.decode(AccountRecord.self, from: futureJSON)
+        XCTAssertEqual(future.subscribedApps, [.gemini])
+
+        let full = AccountRecord(
+            type: .email,
+            email: "sold@example.com",
+            password: "pwd",
+            saleStatus: .sold,
+            subscriptionMethod: .card
+        )
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let round = try decoder.decode(AccountRecord.self, from: encoder.encode(full))
+        XCTAssertEqual(round.saleStatus, .sold)
+        XCTAssertEqual(round.subscriptionMethod, .card)
+    }
+
+    func testSanitizedClearsCrossTypeFields() {
+        let mail = AccountRecord(
+            type: .email,
+            email: "m@example.com",
+            password: "p",
+            subscribedApps: [.gemini],
+            balanceAmount: "10",
+            balanceCurrency: "$",
+            saleStatus: .sold,
+            subscriptionMethod: .appleID
+        ).sanitized
+        XCTAssertTrue(mail.subscribedApps.isEmpty)
+        XCTAssertEqual(mail.balanceAmount, "")
+        XCTAssertEqual(mail.balanceCurrency, "")
+        XCTAssertEqual(mail.saleStatus, .sold)
+        XCTAssertEqual(mail.subscriptionMethod, .appleID)
+
+        let apple = AccountRecord(
+            type: .appleID,
+            email: "a@example.com",
+            password: "p",
+            subscribedApps: [.googleOne, .gemini],
+            balanceAmount: "99",
+            saleStatus: .sold,
+            subscriptionMethod: .card
+        ).sanitized
+        XCTAssertEqual(apple.saleStatus, .unsold)
+        XCTAssertEqual(apple.subscriptionMethod, .unset)
+        XCTAssertEqual(apple.subscribedApps, [.googleOne, .gemini])
+    }
+
+    func testXLSXRoundTripNewFields() throws {
+        let apple = AccountRecord(
+            type: .appleID,
+            email: "new.apple@example.com",
+            password: "Pwd",
+            region: "土耳其",
+            subscribedApps: [.gemini, .gmail],
+            balanceAmount: "88.8",
+            subscribedAppEmails: [SubscribedApp.gemini.rawValue: "host@example.com"]
+        )
+        let mail = AccountRecord(
+            type: .email,
+            email: "new.mail@example.com",
+            password: "Pwd",
+            saleStatus: .sold,
+            subscriptionMethod: .card
+        )
+        let group = FamilyGroup(
+            name: "5x新字段1221",
+            appleID: FamilyAppleID(
+                email: "fg.apple@example.com",
+                password: "Pwd",
+                region: "日本",
+                subscribedApps: [.googleOne],
+                balanceAmount: "300",
+                subscribedAppEmails: [SubscribedApp.googleOne.rawValue: "member@example.com"]
+            ),
+            masterAccount: FamilyMasterAccount(email: "fg.master@example.com", expiry: "1213")
+        )
+
+        let data = ExcelCodec.exportXLSX(records: [apple, mail], familyGroups: [group])
+        let imported = try ExcelCodec.importXLSX(data: data)
+
+        let gotApple = imported.records.first { $0.email == "new.apple@example.com" }
+        XCTAssertEqual(gotApple?.subscribedApps, [.gmail, .gemini])
+        XCTAssertEqual(gotApple?.balanceAmount, "88.8")
+        XCTAssertEqual(gotApple?.balanceDisplay, "₺88.8")
+        XCTAssertEqual(gotApple?.subscribedAppEmails[SubscribedApp.gemini.rawValue], "host@example.com")
+
+        let gotMail = imported.records.first { $0.email == "new.mail@example.com" }
+        XCTAssertEqual(gotMail?.saleStatus, .sold)
+        XCTAssertEqual(gotMail?.subscriptionMethod, .card)
+
+        let gotGroup = imported.familyGroups.first { $0.appleID.email == "fg.apple@example.com" }
+        XCTAssertEqual(gotGroup?.appleID.subscribedApps, [.googleOne])
+        XCTAssertEqual(gotGroup?.appleID.balanceAmount, "300")
+        XCTAssertEqual(gotGroup?.appleID.balanceDisplay, "¥300")
+        XCTAssertEqual(gotGroup?.appleID.subscribedAppEmails[SubscribedApp.googleOne.rawValue], "member@example.com")
+    }
+
+    func testSubscribedAppEmailParsingAndFormatting() {
+        let formatted = SubscribedApp.formatWithEmails(
+            [.googleOne, .gemini],
+            emails: [SubscribedApp.gemini.rawValue: "a@b.com"]
+        )
+        XCTAssertEqual(formatted, "Google One、Gemini=a@b.com")
+
+        let parsed = SubscribedApp.parseListWithEmails("gemini=a@b.com、Google One、unknown=x@y.com")
+        XCTAssertEqual(parsed.apps, [.googleOne, .gemini])
+        XCTAssertEqual(parsed.emails, [SubscribedApp.gemini.rawValue: "a@b.com"])
+    }
+
+    func testEmailAppSubscriptionReverseIndex() {
+        let apple1 = AccountRecord(
+            type: .appleID,
+            email: "Apple.Root@Example.com",
+            password: "Pwd",
+            subscribedApps: [.gemini, .googleOne],
+            subscribedAppEmails: [
+                SubscribedApp.gemini.rawValue: "Host@Example.com",
+                SubscribedApp.googleOne.rawValue: "Sub@Example.com"
+            ]
+        )
+        let group1 = FamilyGroup(
+            name: "测试组",
+            appleID: FamilyAppleID(
+                email: "apple.root@example.com",
+                subscribedApps: [.gemini, .googleDrive],
+                subscribedAppEmails: [
+                    SubscribedApp.gemini.rawValue: "host@example.com",
+                    SubscribedApp.googleDrive.rawValue: "host@example.com"
+                ]
+            ),
+            masterAccount: FamilyMasterAccount(email: "host@example.com")
+        )
+        let index = FamilyHierarchyIndex.buildEmailAppSubscriptions(records: [apple1], groups: [group1])
+        let hostSubs = index["host@example.com"] ?? []
+        XCTAssertEqual(hostSubs.map(\.app), [.gemini, .googleDrive])
+        XCTAssertEqual(hostSubs.first { $0.app == .gemini }?.sourceAccountID, apple1.id)
+        XCTAssertEqual(hostSubs.first { $0.app == .gemini }?.sourceGroupID, group1.id)
+
+        let subSubs = index["sub@example.com"] ?? []
+        XCTAssertEqual(subSubs.map(\.app), [.googleOne])
+    }
+
+    func testFamilyGroupCardAndSingleAppResolution() throws {
+        // 1. 旧版 JSON 向后兼容解码 + 自动提取续费日期与隐藏空白车位
+        let legacyJSON = """
+        {
+          "id": "11111111-1111-1111-1111-111111111111",
+          "name": "5x长期续费1221",
+          "planType": "5x",
+          "renewalDate": "",
+          "maxMembers": 5,
+          "appleID": {
+            "email": "apple@icloud.com",
+            "subscribedApps": ["Google One", "Gemini", "云端硬盘"],
+            "subscribedAppEmails": { "Gemini": "sub2@gmail.com", "Google One": "other@outlook.com" }
+          },
+          "masterAccount": { "email": "master@gmail.com", "expiry": "1213" },
+          "members": [
+            { "email": "sub1@gmail.com", "expiry": "1207" },
+            { "email": "   ", "expiry": "" },
+            { "email": "sub2@gmail.com", "expiry": "1225" }
+          ]
+        }
+        """
+        let legacyGroup = try JSONDecoder().decode(FamilyGroup.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(legacyGroup.subscriptionSource, .appleID)
+        XCTAssertEqual(legacyGroup.cardNumber, "")
+        XCTAssertEqual(legacyGroup.effectiveRenewalDate, "1221")
+        XCTAssertEqual(legacyGroup.filledMemberEntries.count, 2)
+        XCTAssertEqual(legacyGroup.filledMemberEntries.map(\.index), [0, 2])
+        XCTAssertEqual(legacyGroup.resolvedSubscriberTarget, .member(2))
+        XCTAssertEqual(legacyGroup.resolvedSubscriberEmail, "sub2@gmail.com")
+        XCTAssertEqual(legacyGroup.resolvedSubscribedApp, .gemini)
+        XCTAssertFalse(legacyGroup.isMasterSubscriber)
+        XCTAssertTrue(legacyGroup.isMemberSubscriber(at: 2))
+
+        // 2. 显式指定唯一订阅 App 与母号订阅
+        var singleGroup = legacyGroup
+        singleGroup.subscribedApp = .googleDrive
+        singleGroup.subscriberEmail = "MASTER@GMAIL.COM"
+        XCTAssertEqual(singleGroup.resolvedSubscriberTarget, .master)
+        XCTAssertTrue(singleGroup.isMasterSubscriber)
+        XCTAssertFalse(singleGroup.isMemberSubscriber(at: 2))
+        XCTAssertEqual(singleGroup.resolvedSubscribedApp, .googleDrive)
+
+        // 3. 卡订阅编解码往返 + 反向索引唯一 App 映射
+        let cardGroup = FamilyGroup(
+            name: "Pro卡车队",
+            planType: .pro,
+            renewalDate: "0218",
+            subscriptionSource: .card,
+            cardNumber: "Visa 8842",
+            subscriberEmail: "master@gmail.com",
+            subscribedApp: .gemini,
+            maxMembers: 5,
+            masterAccount: FamilyMasterAccount(email: "master@gmail.com", expiry: "0218")
+        )
+        let encoded = try JSONEncoder().encode(cardGroup)
+        let decodedCard = try JSONDecoder().decode(FamilyGroup.self, from: encoded)
+        XCTAssertEqual(decodedCard.subscriptionSource, .card)
+        XCTAssertEqual(decodedCard.cardNumber, "Visa 8842")
+        XCTAssertEqual(decodedCard.effectiveRenewalDate, "0218")
+        XCTAssertEqual(decodedCard.resolvedSubscribedApp, .gemini)
+
+        let idIndex = FamilyHierarchyIndex.buildEmailAppSubscriptions(records: [], groups: [singleGroup])
+        XCTAssertEqual(idIndex["master@gmail.com"]?.map(\.app), [.googleDrive])
+    }
 }

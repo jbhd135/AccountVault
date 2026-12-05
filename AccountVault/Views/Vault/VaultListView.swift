@@ -1,5 +1,12 @@
 import SwiftUI
 
+enum VaultDisplayMode: String, CaseIterable, Identifiable {
+    case hierarchy = "关系树"
+    case flat = "平铺"
+
+    var id: String { rawValue }
+}
+
 enum VaultTypeFilter: String, CaseIterable, Identifiable {
     case all = "全部"
     case appleID = "Apple ID"
@@ -15,19 +22,52 @@ private struct NewFamilyPrefill: Identifiable {
     let masterRecord: AccountRecord?
 }
 
+private struct VaultAppLinkTarget: Identifiable {
+    let accountID: UUID
+    let appleEmail: String
+    let app: SubscribedApp
+    let currentLinkedEmail: String?
+
+    var id: String {
+        "\(accountID.uuidString)_\(app.rawValue)"
+    }
+}
+
 struct VaultListView: View {
     @EnvironmentObject private var store: VaultStore
+    @Binding var externalFocusEmail: String?
+    let onOpenFamilyGroup: (UUID, String?) -> Void
     let onJumpToImport: () -> Void
 
+    init(
+        externalFocusEmail: Binding<String?> = .constant(nil),
+        onOpenFamilyGroup: @escaping (UUID, String?) -> Void = { _, _ in },
+        onJumpToImport: @escaping () -> Void
+    ) {
+        self._externalFocusEmail = externalFocusEmail
+        self.onOpenFamilyGroup = onOpenFamilyGroup
+        self.onJumpToImport = onJumpToImport
+    }
+
     @State private var searchText = ""
+    /// 默认「平铺」：高频的密码 / 2FA / 筛选都在平铺卡片上；关系树作为可选视图
+    @AppStorage("vault.displayMode") private var displayMode: VaultDisplayMode = .flat
+    @SceneStorage("vault.expandedTreeGroupIDs") private var expandedTreeGroupIDsRaw: String = ""
     @State private var typeFilter: VaultTypeFilter = .all
     @State private var subFilter = "all"
+
     @State private var selectedRecord: AccountRecord?
     @State private var editingRecord: AccountRecord?
     @State private var noteEditingRecord: AccountRecord?
     @State private var assigningRecord: AccountRecord?
     @State private var newFamilyPrefill: NewFamilyPrefill?
     @State private var showingCreateSheet = false
+    @State private var linkingAppTarget: VaultAppLinkTarget?
+
+    private var expandedTreeGroupIDs: Set<UUID> {
+        get { ExpandedIDCodec.decode(expandedTreeGroupIDsRaw) }
+        nonmutating set { expandedTreeGroupIDsRaw = ExpandedIDCodec.encode(newValue) }
+    }
 
     private var availableSubFilters: [(key: String, label: String)] {
         var chips: [(String, String)] = [("all", "全部筛选")]
@@ -47,10 +87,24 @@ struct VaultListView: View {
             for reg in regions {
                 chips.append(("region:\(reg)", "\(RegionHelper.flag(for: reg)) \(reg)"))
             }
+            for app in SubscribedApp.allCases where store.records.contains(where: { $0.type == .appleID && $0.subscribedApps.contains(app) }) {
+                chips.append(("app:\(app.rawValue)", app.rawValue))
+            }
         }
         if typeFilter != .appleID {
             for p in providers {
                 chips.append(("provider:\(p)", p))
+            }
+            for sale in EmailSaleStatus.allCases where store.records.contains(where: { $0.type == .email && $0.saleStatus == sale }) {
+                chips.append(("sale:\(sale.rawValue)", sale.rawValue))
+            }
+            for method in EmailSubscriptionMethod.allCases where method != .unset && store.records.contains(where: { $0.type == .email && $0.subscriptionMethod == method }) {
+                chips.append(("method:\(method.rawValue)", method.rawValue))
+            }
+            if typeFilter == .email {
+                for app in SubscribedApp.allCases where store.records.contains(where: { $0.type == .email && store.appSubscriptions(forEmail: $0.email).contains(where: { $0.app == app }) }) {
+                    chips.append(("app:\(app.rawValue)", app.rawValue))
+                }
             }
         }
         for st in AccountStatus.allCases where store.records.contains(where: { $0.status == st }) {
@@ -77,19 +131,20 @@ struct VaultListView: View {
                         case "region": if r.region != parts[1] { return false }
                         case "provider": if RegionHelper.emailProvider(for: r.email) != parts[1] { return false }
                         case "status": if r.status.rawValue != parts[1] { return false }
+                        case "sale": if r.type != .email || r.saleStatus.rawValue != parts[1] { return false }
+                        case "method": if r.type != .email || r.subscriptionMethod.rawValue != parts[1] { return false }
+                        case "app":
+                            if r.type == .appleID {
+                                if !r.subscribedApps.contains(where: { $0.rawValue == parts[1] }) { return false }
+                            } else {
+                                if !store.appSubscriptions(forEmail: r.email).contains(where: { $0.app.rawValue == parts[1] }) { return false }
+                            }
                         default: break
                         }
                     }
                 }
 
-                guard !q.isEmpty else { return true }
-                let qaText = r.securityQuestions.map { "\($0.label) \($0.answer)" }.joined(separator: " ")
-                let haystack = [
-                    r.email, r.effectiveRecoveryEmail, r.region, r.birthday,
-                    r.status.rawValue, r.notes, r.tags.joined(separator: " "),
-                    qaText, RegionHelper.emailProvider(for: r.email)
-                ].joined(separator: " ").lowercased()
-                return haystack.contains(q)
+                return matchesRecordSearch(r, query: q)
             }
             .sorted { a, b in
                 if a.pinned != b.pinned { return a.pinned && !b.pinned }
@@ -97,58 +152,64 @@ struct VaultListView: View {
             }
     }
 
+    private var filteredTreeGroups: [FamilyGroup] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return store.familyGroups }
+        return store.familyGroups.filter { g in
+            let memberHay = g.members.map { "\($0.email) \($0.expiry) \($0.note)" }.joined(separator: " ")
+            let sqHay = g.appleID.securityQuestions.map { "\($0.label) \($0.answer)" }.joined(separator: " ")
+            let all = [
+                g.name, g.planType.rawValue, g.renewalDate, g.notes,
+                g.appleID.email, g.appleID.region, g.appleID.birthday, g.appleID.notes, sqHay,
+                g.masterAccount.email, g.masterAccount.expiry, g.masterAccount.notes, memberHay
+            ].joined(separator: " ").lowercased()
+            return all.contains(q)
+        }
+    }
+
+    private var unassignedRecords: [AccountRecord] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return store.records
+            .filter { r in
+                !store.isEmailInAnyFamily(r.email) && matchesRecordSearch(r, query: q)
+            }
+            .sorted { a, b in
+                if a.pinned != b.pinned { return a.pinned && !b.pinned }
+                if a.type != b.type { return a.type == .appleID }
+                return a.updatedAt > b.updatedAt
+            }
+    }
+
+    private func matchesRecordSearch(_ r: AccountRecord, query q: String) -> Bool {
+        guard !q.isEmpty else { return true }
+        let qaText = r.securityQuestions.map { "\($0.label) \($0.answer)" }.joined(separator: " ")
+        let extraText: String
+        if r.type == .appleID {
+            let linkedEmails = r.subscribedAppEmails.values.joined(separator: " ")
+            extraText = "\(SubscribedApp.joined(r.subscribedApps)) \(r.balanceAmount) \(linkedEmails)"
+        } else {
+            let subs = store.appSubscriptions(forEmail: r.email)
+            let subAppsText = subs.map { "\($0.app.rawValue) \($0.app.shortName) \($0.appleIDEmail)" }.joined(separator: " ")
+            extraText = "\(r.saleStatus.rawValue) \(r.subscriptionMethod.rawValue) \(subAppsText)"
+        }
+        let haystack = [
+            r.email, r.effectiveRecoveryEmail, r.region, r.birthday,
+            r.status.rawValue, r.notes, r.tags.joined(separator: " "),
+            qaText, RegionHelper.emailProvider(for: r.email), extraText
+        ].joined(separator: " ").lowercased()
+        return haystack.contains(q)
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView {
                 LazyVStack(spacing: 12) {
-                    // Type segment
-                    Picker("分类", selection: $typeFilter) {
-                        ForEach(VaultTypeFilter.allCases) { f in
-                            Text(f.rawValue).tag(f)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .onChange(of: typeFilter) { _, _ in
-                        subFilter = "all"
-                    }
+                    modeToggleHeader
 
-                    // Horizontal secondary filters
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(availableSubFilters, id: \.key) { chip in
-                                FilterChipButton(title: chip.label, isSelected: subFilter == chip.key) {
-                                    subFilter = chip.key
-                                }
-                            }
-                        }
-                    }
-
-                    if filteredRecords.isEmpty {
-                        emptyStateCard
+                    if displayMode == .hierarchy {
+                        hierarchyContent
                     } else {
-                        ForEach(filteredRecords) { record in
-                            let usages = store.familyUsageLabels(forEmail: record.email)
-                            AccountCardView(
-                                record: record,
-                                familyUsages: usages,
-                                hideSecrets: store.hideSecrets,
-                                onTapCard: { selectedRecord = record },
-                                onTogglePin: { store.togglePin(accountID: record.id) },
-                                onEditNote: { noteEditingRecord = record },
-                                onQuickAssignFamily: { assigningRecord = record },
-                                onCopy: { val, label in store.copy(val, label: label) },
-                                onCopyLiveTOTP: { sec in store.copyLiveTOTP(secret: sec) },
-                                onCopyFormatted: {
-                                    store.copy(ClipboardHelper.formatStandardCopyText(for: record), label: "统一排版文本")
-                                },
-                                onStartResetCooldown72h: {
-                                    store.startOrResetAccountCooldown72h(accountID: record.id)
-                                },
-                                onClearCooldown72h: {
-                                    store.clearAccountCooldown72h(accountID: record.id)
-                                }
-                            )
-                        }
+                        flatContent
                     }
                 }
                 .padding(.horizontal, 14)
@@ -158,6 +219,12 @@ struct VaultListView: View {
             .navigationTitle("账号库")
             .navigationBarTitleDisplayMode(.inline)
             .searchable(text: $searchText, prompt: "秒搜邮箱、土耳其、密保、1974、备注...")
+            .onAppear {
+                applyExternalFocusIfNeeded()
+            }
+            .onChange(of: externalFocusEmail) { _, _ in
+                applyExternalFocusIfNeeded()
+            }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button {
@@ -224,7 +291,218 @@ struct VaultListView: View {
             .sheet(isPresented: $showingCreateSheet) {
                 AccountEditSheet(existing: nil)
             }
+            .sheet(item: $linkingAppTarget) { target in
+                AppEmailLinkSheet(
+                    appleIDEmail: target.appleEmail,
+                    app: target.app,
+                    currentLinkedEmail: target.currentLinkedEmail,
+                    onSelectEmail: { email in
+                        store.linkAccountSubscribedApp(accountID: target.accountID, app: target.app, toEmail: email)
+                    },
+                    onJumpToEmail: { targetEmail in
+                        focusEmailInFlatMode(targetEmail)
+                    }
+                )
+            }
         }
+    }
+
+    // MARK: - Top Display Mode Switcher
+
+    private var modeToggleHeader: some View {
+        HStack(spacing: 10) {
+            Picker("展示模式", selection: $displayMode) {
+                ForEach(VaultDisplayMode.allCases) { mode in
+                    Text(mode.rawValue).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            .frame(maxWidth: 180)
+
+            Spacer()
+
+            Text("\(store.familyGroups.count) 组 · \(store.records.count) 账号")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    // MARK: - Hierarchy Tree Mode
+
+    @ViewBuilder
+    private var hierarchyContent: some View {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let groups = filteredTreeGroups
+        let freeRecords = unassignedRecords
+        let expanded = expandedTreeGroupIDs
+
+        if groups.isEmpty && freeRecords.isEmpty {
+            emptyStateCard
+        } else {
+            if !groups.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Label("已归属家庭组关系树", systemImage: "point.3.connected.trianglepath.dotted")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text("\(groups.count) 组")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
+                    .padding(.horizontal, 2)
+
+                    HierarchyTreeLegendStrip()
+
+                    ForEach(groups) { group in
+                        let isExpanded = !q.isEmpty || expanded.contains(group.id)
+                        VaultFamilyTreeCard(
+                            group: group,
+                            isExpanded: isExpanded,
+                            highlightQuery: q,
+                            onToggleExpand: {
+                                var ids = expandedTreeGroupIDs
+                                if ids.contains(group.id) {
+                                    ids.remove(group.id)
+                                } else {
+                                    ids.insert(group.id)
+                                }
+                                ids.formIntersection(Set(store.familyGroups.map(\.id)))
+                                withAnimation(.snappy(duration: 0.24)) {
+                                    expandedTreeGroupIDs = ids
+                                }
+                            },
+                            onJumpToFamilyTab: { targetEmail in
+                                onOpenFamilyGroup(group.id, targetEmail)
+                            },
+                            onOpenAccountDetail: { email in
+                                if let rec = store.findRecord(byEmail: email) {
+                                    selectedRecord = rec
+                                } else {
+                                    store.showToast("该邮箱仅存在于家庭组中，点右上角可跳转管理")
+                                }
+                            }
+                        )
+                    }
+                }
+            }
+
+            if !freeRecords.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Label("未分配独立账号", systemImage: "tray")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text("\(freeRecords.count) 条可组车")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
+                    .padding(.horizontal, 2)
+                    .padding(.top, groups.isEmpty ? 0 : 6)
+
+                    ForEach(freeRecords) { record in
+                        makeAccountCard(record: record, usages: [])
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Flat Mode
+
+    @ViewBuilder
+    private var flatContent: some View {
+        // Type segment
+        Picker("分类", selection: $typeFilter) {
+            ForEach(VaultTypeFilter.allCases) { f in
+                Text(f.rawValue).tag(f)
+            }
+        }
+        .pickerStyle(.segmented)
+        .onChange(of: typeFilter) { _, _ in
+            subFilter = "all"
+        }
+
+        // Horizontal secondary filters
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(availableSubFilters, id: \.key) { chip in
+                    FilterChipButton(title: chip.label, isSelected: subFilter == chip.key) {
+                        subFilter = chip.key
+                    }
+                }
+            }
+        }
+
+        let recs = filteredRecords
+        if recs.isEmpty {
+            emptyStateCard
+        } else {
+            ForEach(recs) { record in
+                let usages = store.familyUsages(forEmail: record.email)
+                makeAccountCard(record: record, usages: usages)
+            }
+        }
+    }
+
+    private func makeAccountCard(record: AccountRecord, usages: [FamilyUsageMatch]) -> some View {
+        let emailSubs = record.type == .email ? store.appSubscriptions(forEmail: record.email) : []
+        return AccountCardView(
+            record: record,
+            familyUsages: usages,
+            emailSubscriptions: emailSubs,
+            hideSecrets: store.hideSecrets,
+            onTapCard: { selectedRecord = record },
+            onTapUsage: { usage in
+                onOpenFamilyGroup(usage.groupID, record.email)
+            },
+            onTapSubscribedApp: { app in
+                linkingAppTarget = VaultAppLinkTarget(
+                    accountID: record.id,
+                    appleEmail: record.email,
+                    app: app,
+                    currentLinkedEmail: record.subscribedAppEmails[app.rawValue]
+                )
+            },
+            onTapEmailSubscription: { sub in
+                focusEmailInFlatMode(sub.appleIDEmail)
+                store.showToast("\(sub.app.rawValue) 来自 \(sub.appleIDEmail)")
+            },
+            onTogglePin: { store.togglePin(accountID: record.id) },
+            onEditNote: { noteEditingRecord = record },
+            onQuickAssignFamily: { assigningRecord = record },
+            onCopy: { val, label in store.copy(val, label: label) },
+            onCopyLiveTOTP: { sec in store.copyLiveTOTP(secret: sec) },
+            onCopyFormatted: {
+                store.copy(ClipboardHelper.formatStandardCopyText(for: record), label: "统一排版文本")
+            },
+            onStartResetCooldown72h: {
+                store.startOrResetAccountCooldown72h(accountID: record.id)
+            },
+            onClearCooldown72h: {
+                store.clearAccountCooldown72h(accountID: record.id)
+            },
+            onAdjustCooldown72h: { hours in
+                store.adjustAccountCooldown72h(accountID: record.id, byHours: hours)
+            }
+        )
+    }
+
+    private func focusEmailInFlatMode(_ target: String) {
+        let clean = target.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        displayMode = .flat
+        typeFilter = .all
+        subFilter = "all"
+        searchText = clean
+    }
+
+    private func applyExternalFocusIfNeeded() {
+        guard let target = externalFocusEmail?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !target.isEmpty else { return }
+        focusEmailInFlatMode(target)
+        externalFocusEmail = nil
     }
 
     private var emptyStateCard: some View {
@@ -232,9 +510,9 @@ struct VaultListView: View {
             Image(systemName: "tray")
                 .font(.system(size: 36))
                 .foregroundStyle(.secondary)
-            Text(store.records.isEmpty ? "账号库还是空的" : "没有找到匹配的账号")
+            Text(store.records.isEmpty && store.familyGroups.isEmpty ? "账号库还是空的" : "没有找到匹配的账号")
                 .font(.headline)
-            Text(store.records.isEmpty ? "支持粘贴邮箱/2FA/Apple ID 智能自动排版，或直接导入 Excel 文件" : "换个关键词试试")
+            Text(store.records.isEmpty && store.familyGroups.isEmpty ? "支持粘贴邮箱/2FA/Apple ID 智能自动排版，或直接导入 Excel 文件" : "换个关键词试试")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -259,11 +537,147 @@ struct VaultListView: View {
     }
 }
 
+// MARK: - Vault Hierarchy Tree Card (Compact Read-First Overview)
+
+private struct VaultFamilyTreeCard: View {
+    @EnvironmentObject private var store: VaultStore
+    let group: FamilyGroup
+    let isExpanded: Bool
+    let highlightQuery: String
+    let onToggleExpand: () -> Void
+    let onJumpToFamilyTab: (String?) -> Void
+    let onOpenAccountDetail: (String) -> Void
+
+    var body: some View {
+        let flag = RegionHelper.flag(for: group.appleID.region)
+        let maxSlots = group.effectiveMaxSlots
+
+        VStack(alignment: .leading, spacing: 0) {
+            // Header
+            HStack(spacing: 6) {
+                Button(action: onToggleExpand) {
+                    HStack(spacing: 6) {
+                        FamilyPlanBadge(plan: group.planType)
+                        Text(group.name.isEmpty ? "未命名家庭组" : group.name)
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    onJumpToFamilyTab(nil)
+                } label: {
+                    HStack(spacing: 2) {
+                        Text("去家庭组")
+                        Image(systemName: "chevron.right")
+                            .imageScale(.small)
+                    }
+                    .font(.caption2.weight(.semibold))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3.5)
+                    .background(Color.accentColor.opacity(0.12))
+                    .foregroundStyle(Color.accentColor)
+                    .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+
+                Button(action: onToggleExpand) {
+                    Image(systemName: "chevron.down")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .rotationEffect(.degrees(isExpanded ? 180 : 0))
+                        .padding(4)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isExpanded ? "收起" : "展开")
+            }
+
+            // 折叠时的「Apple ID → 主号」速览
+            Button(action: onToggleExpand) {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Circle().fill(Color.green).frame(width: 6, height: 6)
+                        if !flag.isEmpty {
+                            Text(flag).font(.caption2)
+                        }
+                        Text(group.appleID.email.isEmpty ? "未设订阅 Apple ID" : group.appleID.email)
+                            .font(.system(.caption, design: .monospaced).weight(.medium))
+                            .foregroundStyle(group.appleID.email.isEmpty ? .tertiary : .primary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer()
+                        if group.subscriptionSource == .appleID, let app = group.resolvedSubscribedApp {
+                            SubscribedAppIconView(app: app, size: 17, cornerRadius: 4.5)
+                        }
+                        if let bal = group.appleID.balanceDisplay {
+                            Text(bal)
+                                .font(.caption2.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(Color.teal)
+                        }
+                    }
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.turn.down.right")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                            .padding(.leading, 2)
+                        Circle().fill(Color.orange).frame(width: 6, height: 6)
+                        Text(group.masterAccount.email.isEmpty ? "未设会员主号" : group.masterAccount.email)
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundStyle(group.masterAccount.email.isEmpty ? .tertiary : .secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer()
+                        if group.isMasterSubscriber {
+                            FamilySubscriberIconView(app: group.resolvedSubscribedApp, size: 17)
+                        }
+                        SlotOccupancyDotsView(group: group)
+                        Text("\(group.filledCount)/\(maxSlots)")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.top, 8)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isExpanded {
+                Divider().padding(.vertical, 10)
+
+                FamilyTreeView(
+                    group: group,
+                    style: .compact,
+                    highlightQuery: highlightQuery,
+                    onOpenAccount: onOpenAccountDetail
+                )
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
+        .padding(13)
+        .background(Color(.secondarySystemGroupedBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 16))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16)
+                .stroke(Color(.separator).opacity(0.25), lineWidth: 0.6)
+        )
+    }
+}
+
+// MARK: - Decluttered Account Card View
+
 private struct AccountCardView: View {
     let record: AccountRecord
-    let familyUsages: [String]
+    let familyUsages: [FamilyUsageMatch]
+    let emailSubscriptions: [EmailAppSubscription]
     let hideSecrets: Bool
     let onTapCard: () -> Void
+    let onTapUsage: (FamilyUsageMatch) -> Void
+    let onTapSubscribedApp: (SubscribedApp) -> Void
+    let onTapEmailSubscription: (EmailAppSubscription) -> Void
     let onTogglePin: () -> Void
     let onEditNote: () -> Void
     let onQuickAssignFamily: () -> Void
@@ -272,6 +686,7 @@ private struct AccountCardView: View {
     let onCopyFormatted: () -> Void
     let onStartResetCooldown72h: () -> Void
     let onClearCooldown72h: () -> Void
+    let onAdjustCooldown72h: (Int) -> Void
 
     private func masked(_ s: String) -> String {
         guard !s.isEmpty else { return "—" }
@@ -279,70 +694,83 @@ private struct AccountCardView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            // Top Row: Type + Status + Quick Family / Note / Pin
+        VStack(alignment: .leading, spacing: 9) {
+            // Decluttered Top Row: Type Pill + Non-Normal Status + Pin + More Menu
             HStack(spacing: 6) {
-                HStack(spacing: 6) {
-                    if record.type == .appleID {
-                        let flag = RegionHelper.flag(for: record.region)
-                        Text("\(flag) \(record.region.isEmpty ? "Apple ID" : record.region)")
-                            .font(.caption2.weight(.semibold))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(Color.accentColor.opacity(0.14))
-                            .foregroundStyle(Color.accentColor)
-                            .clipShape(Capsule())
-                    } else {
-                        Text("✉️ \(RegionHelper.emailProvider(for: record.email))")
-                            .font(.caption2.weight(.semibold))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(Color(.tertiarySystemFill))
-                            .foregroundStyle(.secondary)
-                            .clipShape(Capsule())
-                    }
+                if record.type == .appleID {
+                    let flag = RegionHelper.flag(for: record.region)
+                    Text("\(flag) \(record.region.isEmpty ? "Apple ID" : record.region)")
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.green.opacity(0.13))
+                        .foregroundStyle(.green)
+                        .clipShape(Capsule())
+                } else {
+                    Text(RegionHelper.emailProvider(for: record.email))
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color(.tertiarySystemFill))
+                        .foregroundStyle(.secondary)
+                        .clipShape(Capsule())
+                }
+
+                if record.status != .normal {
                     StatusPill(status: record.status)
+                }
+
+                if record.type == .email {
+                    EmailSalePills(sale: record.saleStatus, method: record.subscriptionMethod)
                 }
 
                 Spacer()
 
-                Button(action: onQuickAssignFamily) {
-                    HStack(spacing: 3) {
-                        Image(systemName: "person.3.fill")
-                            .font(.caption2)
-                        Text("组家庭组")
-                            .font(.caption2.weight(.semibold))
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Color.green.opacity(0.14))
-                    .foregroundStyle(.green)
-                    .clipShape(Capsule())
-                }
-                .buttonStyle(.plain)
-
-                Button(action: onEditNote) {
-                    Image(systemName: record.notes.isEmpty ? "note.text.badge.plus" : "note.text")
-                        .font(.subheadline)
-                        .foregroundStyle(record.notes.isEmpty ? Color.secondary : Color.accentColor)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("编辑备注")
-
                 Button(action: onTogglePin) {
                     Image(systemName: record.pinned ? "star.fill" : "star")
                         .font(.subheadline)
-                        .foregroundStyle(record.pinned ? Color.orange : Color.secondary)
+                        .foregroundStyle(record.pinned ? Color.orange : Color(.tertiaryLabel))
                 }
                 .buttonStyle(.plain)
+
+                Menu {
+                    Button {
+                        onTapCard()
+                    } label: {
+                        Label("查看 / 编辑详情", systemImage: "doc.text.magnifyingglass")
+                    }
+                    Button {
+                        onQuickAssignFamily()
+                    } label: {
+                        Label("编入家庭组", systemImage: "person.3.fill")
+                    }
+                    Button {
+                        onEditNote()
+                    } label: {
+                        Label(record.notes.isEmpty ? "添加备注" : "编辑备注", systemImage: "note.text")
+                    }
+                    if record.type == .appleID {
+                        Button {
+                            onStartResetCooldown72h()
+                        } label: {
+                            Label(record.cooldownEndAt == nil ? "开启 72h 限购倒计时" : "重置 72h 限购倒计时", systemImage: "timer")
+                        }
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .padding(2)
+                }
             }
 
-            // Email & Password
+            // Email & Password (tap body to open detail)
             VStack(alignment: .leading, spacing: 4) {
                 Text(record.email)
                     .font(.system(.subheadline, design: .monospaced).weight(.semibold))
                     .foregroundStyle(.primary)
-                    .lineLimit(2)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
 
                 HStack {
                     Text("密码：\(masked(record.password))")
@@ -364,25 +792,61 @@ private struct AccountCardView: View {
                         .lineLimit(1)
                 }
             }
+            .contentShape(Rectangle())
+            .onTapGesture(perform: onTapCard)
 
-            // Family Usage Badge (if already assigned to any family group)
+            if record.type == .appleID && (!record.subscribedApps.isEmpty || record.balanceDisplay != nil) {
+                HStack(spacing: 6) {
+                    if let bal = record.balanceDisplay {
+                        BalancePill(text: bal)
+                    }
+                    SubscribedAppChipsView(
+                        apps: record.subscribedApps,
+                        appEmails: record.subscribedAppEmails,
+                        onTapApp: onTapSubscribedApp
+                    )
+                }
+            }
+
+            if record.type == .email && !emailSubscriptions.isEmpty {
+                EmailSubscribedAppsView(
+                    subscriptions: emailSubscriptions,
+                    onTapSubscription: onTapEmailSubscription
+                )
+            }
+
+            // Clickable Family Usage Chips (Jump to Family Tab)
             if !familyUsages.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
-                        ForEach(familyUsages, id: \.self) { label in
-                            Text("👥 \(label)")
-                                .font(.caption2.weight(.medium))
-                                .padding(.horizontal, 8)
+                        ForEach(familyUsages) { usage in
+                            Button {
+                                onTapUsage(usage)
+                            } label: {
+                                HStack(spacing: 5) {
+                                    FamilyRoleBadge(role: usage.role, customLabel: usage.shortRoleLabel)
+                                    Text("\(usage.planType.rawValue) · \(usage.groupName.isEmpty ? "家庭组" : usage.groupName)")
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption2.weight(.bold))
+                                        .imageScale(.small)
+                                        .foregroundStyle(.tertiary)
+                                }
+                                .padding(.trailing, 7)
+                                .padding(.leading, 3)
                                 .padding(.vertical, 3)
-                                .background(Color.orange.opacity(0.13))
-                                .foregroundStyle(.orange)
+                                .background(Color(.tertiarySystemGroupedBackground))
                                 .clipShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
                         }
                     }
                 }
             }
 
-            // Note Strip (visible right on card, tap to quick-edit)
+            // Note Strip
             if !record.notes.isEmpty {
                 Button(action: onEditNote) {
                     HStack(spacing: 5) {
@@ -397,7 +861,7 @@ private struct AccountCardView: View {
                         Spacer()
                     }
                     .padding(.horizontal, 9)
-                    .padding(.vertical, 6)
+                    .padding(.vertical, 5)
                     .background(Color(.tertiarySystemGroupedBackground))
                     .clipShape(RoundedRectangle(cornerRadius: 8))
                 }
@@ -430,16 +894,18 @@ private struct AccountCardView: View {
                 }
             }
 
-            // Apple ID 72h Purchase Limit Countdown
+            // Apple ID 72h Countdown (Only shown when active or ready, decluttered when idle)
             if record.type == .appleID {
                 AppleCooldown72hBar(
                     endAt: record.cooldownEndAt,
+                    hideWhenIdle: true,
                     onStartOrReset: onStartResetCooldown72h,
-                    onClear: onClearCooldown72h
+                    onClear: onClearCooldown72h,
+                    onAdjust: onAdjustCooldown72h
                 )
             }
 
-            // Live 2FA Strip (Emails only — Apple ID never shows 2FA)
+            // Live 2FA Strip
             if record.type == .email && record.hasTOTP {
                 TimelineView(.periodic(from: .now, by: 1.0)) { context in
                     if let totp = TOTPGenerator.generate(secret: record.effectiveTOTPSecret, at: context.date) {
@@ -463,27 +929,27 @@ private struct AccountCardView: View {
                                     .foregroundStyle(Color.accentColor)
                             }
                             .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
+                            .padding(.vertical, 6)
                             .background(Color(.tertiarySystemGroupedBackground))
-                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                            .clipShape(RoundedRectangle(cornerRadius: 9))
                         }
                         .buttonStyle(.plain)
                     }
                 }
             }
 
-            // One-tap Copy Footer
-            HStack(spacing: 8) {
+            // Lightweight Copy Footer
+            HStack(spacing: 7) {
                 Button {
                     onCopy(record.email, "账号邮箱")
                 } label: {
                     Text("复制邮箱")
                         .font(.caption.weight(.medium))
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 7)
+                        .padding(.vertical, 6)
                         .background(Color(.tertiarySystemGroupedBackground))
                         .foregroundStyle(.primary)
-                        .clipShape(RoundedRectangle(cornerRadius: 9))
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
                 }
                 .buttonStyle(.plain)
 
@@ -493,29 +959,31 @@ private struct AccountCardView: View {
                     Text("复制密码")
                         .font(.caption.weight(.medium))
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 7)
+                        .padding(.vertical, 6)
                         .background(Color(.tertiarySystemGroupedBackground))
                         .foregroundStyle(.primary)
-                        .clipShape(RoundedRectangle(cornerRadius: 9))
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
                 }
                 .buttonStyle(.plain)
 
                 Button(action: onCopyFormatted) {
-                    Text("统一格式复制")
+                    Text("统一格式")
                         .font(.caption.weight(.semibold))
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 7)
-                        .background(Color.accentColor.opacity(0.14))
+                        .padding(.vertical, 6)
+                        .background(Color.accentColor.opacity(0.13))
                         .foregroundStyle(Color.accentColor)
-                        .clipShape(RoundedRectangle(cornerRadius: 9))
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
                 }
                 .buttonStyle(.plain)
             }
         }
-        .padding(14)
+        .padding(13)
         .background(Color(.secondarySystemGroupedBackground))
         .clipShape(RoundedRectangle(cornerRadius: 16))
-        .contentShape(RoundedRectangle(cornerRadius: 16))
-        .onTapGesture(perform: onTapCard)
+        .overlay(
+            RoundedRectangle(cornerRadius: 16)
+                .stroke(Color(.separator).opacity(0.24), lineWidth: 0.6)
+        )
     }
 }

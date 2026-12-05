@@ -35,15 +35,15 @@ struct FilterChipButton: View {
     var body: some View {
         Button(action: action) {
             Text(title)
-                .font(.caption.weight(isSelected ? .semibold : .regular))
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
+                .font(.caption.weight(isSelected ? .semibold : .medium))
+                .padding(.horizontal, 11)
+                .padding(.vertical, 5.5)
                 .background(isSelected ? Color.accentColor : Color(.secondarySystemGroupedBackground))
                 .foregroundStyle(isSelected ? Color.white : Color.secondary)
                 .clipShape(Capsule())
                 .overlay(
                     Capsule()
-                        .stroke(isSelected ? Color.clear : Color(.separator).opacity(0.4), lineWidth: 0.8)
+                        .stroke(isSelected ? Color.clear : Color(.separator).opacity(0.28), lineWidth: 0.7)
                 )
         }
         .buttonStyle(.plain)
@@ -107,13 +107,14 @@ struct ExpiryBadgeView: View {
             case .ok, .none: return .secondary
             }
         }()
+        let isMutedEmpty = (info.status == .none && raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
         Text(info.badgeText)
             .font(.caption2.monospaced().weight(info.status == .ok || info.status == .none ? .regular : .semibold))
             .padding(.horizontal, 7)
             .padding(.vertical, 3)
-            .background(color.opacity(info.status == .ok || info.status == .none ? 0.12 : 0.16))
-            .foregroundStyle(color)
+            .background(color.opacity(isMutedEmpty ? 0.08 : (info.status == .ok || info.status == .none ? 0.12 : 0.16)))
+            .foregroundStyle(isMutedEmpty ? Color(.tertiaryLabel) : color)
             .clipShape(Capsule())
             .lineLimit(1)
     }
@@ -220,67 +221,75 @@ struct LockScreenOverlayView: View {
 
 struct AppleCooldown72hBar: View {
     let endAt: Date?
+    var hideWhenIdle: Bool = false
     let onStartOrReset: () -> Void
     let onClear: () -> Void
+    var onAdjust: ((Int) -> Void)? = nil
+
+    @State private var showingAdjust = false
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1.0)) { context in
             let info = Cooldown72hHelper.evaluate(endAt: endAt, now: context.date)
             switch info.state {
             case .idle:
-                Button(action: onStartOrReset) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "timer")
-                            .font(.caption.weight(.semibold))
-                        Text("开启 72h 限购倒计时")
-                            .font(.caption.weight(.medium))
-                        Spacer()
-                        Text("点击计时")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    .foregroundStyle(Color.accentColor)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 7)
-                    .background(Color.accentColor.opacity(0.10))
-                    .clipShape(RoundedRectangle(cornerRadius: 10))
-                }
-                .buttonStyle(.plain)
-
-            case .counting:
-                HStack(spacing: 6) {
-                    Image(systemName: "hourglass")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Color.orange)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("限购倒计时 \(info.countdownText)")
-                            .font(.system(.caption, design: .monospaced).weight(.bold))
-                            .foregroundStyle(Color.orange)
-                            .monospacedDigit()
-                        Text("\(info.unlockTimeText) 开放购买")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Button("重置", action: onStartOrReset)
-                        .font(.caption2.weight(.semibold))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(Color.orange.opacity(0.16))
-                        .foregroundStyle(Color.orange)
-                        .clipShape(RoundedRectangle(cornerRadius: 7))
-                        .buttonStyle(.plain)
-
-                    Button(action: onClear) {
-                        Image(systemName: "xmark")
-                            .font(.caption2.weight(.semibold))
-                            .padding(5)
-                            .background(Color(.tertiarySystemFill))
-                            .foregroundStyle(.secondary)
-                            .clipShape(Circle())
+                if hideWhenIdle {
+                    EmptyView()
+                } else {
+                    Button(action: onStartOrReset) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "timer")
+                                .font(.caption.weight(.semibold))
+                            Text("开启 72h 限购倒计时")
+                                .font(.caption.weight(.medium))
+                            Spacer()
+                            Text("点击计时")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(Color.accentColor.opacity(0.10))
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("清除倒计时")
+                }
+
+            case .counting:
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "hourglass")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color.orange)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("限购倒计时 \(info.countdownText)")
+                                .font(.system(.caption, design: .monospaced).weight(.bold))
+                                .foregroundStyle(Color.orange)
+                                .monospacedDigit()
+                            Text("\(info.unlockTimeText) 开放购买")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if onAdjust != nil {
+                            adjustToggle(tint: .orange)
+                        }
+                        Button("重置", action: onStartOrReset)
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Color.orange.opacity(0.16))
+                            .foregroundStyle(Color.orange)
+                            .clipShape(RoundedRectangle(cornerRadius: 7))
+                            .buttonStyle(.plain)
+
+                        clearButton
+                    }
+
+                    if showingAdjust, let onAdjust {
+                        adjustRow(tint: .orange, onAdjust: onAdjust)
+                    }
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 7)
@@ -288,38 +297,38 @@ struct AppleCooldown72hBar: View {
                 .clipShape(RoundedRectangle(cornerRadius: 10))
 
             case .ready:
-                HStack(spacing: 6) {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Color.green)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("72h 已开放 · 可购买")
-                            .font(.caption.weight(.bold))
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.caption.weight(.semibold))
                             .foregroundStyle(Color.green)
-                        Text("已于 \(info.unlockTimeText) 解锁")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Button("重置72h", action: onStartOrReset)
-                        .font(.caption2.weight(.semibold))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(Color.green.opacity(0.16))
-                        .foregroundStyle(Color.green)
-                        .clipShape(RoundedRectangle(cornerRadius: 7))
-                        .buttonStyle(.plain)
-
-                    Button(action: onClear) {
-                        Image(systemName: "xmark")
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("72h 已开放 · 可购买")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(Color.green)
+                            Text("已于 \(info.unlockTimeText) 解锁")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if onAdjust != nil {
+                            adjustToggle(tint: .green)
+                        }
+                        Button("重置72h", action: onStartOrReset)
                             .font(.caption2.weight(.semibold))
-                            .padding(5)
-                            .background(Color(.tertiarySystemFill))
-                            .foregroundStyle(.secondary)
-                            .clipShape(Circle())
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Color.green.opacity(0.16))
+                            .foregroundStyle(Color.green)
+                            .clipShape(RoundedRectangle(cornerRadius: 7))
+                            .buttonStyle(.plain)
+
+                        clearButton
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("清除倒计时")
+
+                    if showingAdjust, let onAdjust {
+                        adjustRow(tint: .green, onAdjust: onAdjust)
+                    }
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 7)
@@ -328,5 +337,53 @@ struct AppleCooldown72hBar: View {
             }
         }
     }
-}
 
+    private var clearButton: some View {
+        Button(action: onClear) {
+            Image(systemName: "xmark")
+                .font(.caption2.weight(.semibold))
+                .padding(5)
+                .background(Color(.tertiarySystemFill))
+                .foregroundStyle(.secondary)
+                .clipShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("清除倒计时")
+    }
+
+    private func adjustToggle(tint: Color) -> some View {
+        Button {
+            withAnimation(.snappy(duration: 0.2)) {
+                showingAdjust.toggle()
+            }
+        } label: {
+            Image(systemName: "plusminus")
+                .font(.caption2.weight(.semibold))
+                .padding(5)
+                .background(showingAdjust ? tint : tint.opacity(0.16))
+                .foregroundStyle(showingAdjust ? Color.white : tint)
+                .clipShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("微调倒计时")
+    }
+
+    private func adjustRow(tint: Color, onAdjust: @escaping (Int) -> Void) -> some View {
+        HStack(spacing: 6) {
+            ForEach([-12, -1, 1, 12], id: \.self) { hours in
+                let title = hours > 0 ? "+\(hours)h" : "\(hours)h"
+                Button(title) {
+                    onAdjust(hours)
+                }
+                .font(.caption2.monospacedDigit().weight(.semibold))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 5)
+                .background(Color(.secondarySystemGroupedBackground))
+                .foregroundStyle(tint)
+                .clipShape(RoundedRectangle(cornerRadius: 7))
+                .buttonStyle(.plain)
+            }
+        }
+        .transition(.opacity.combined(with: .move(edge: .top)))
+    }
+}

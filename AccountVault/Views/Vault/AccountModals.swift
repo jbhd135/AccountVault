@@ -10,6 +10,7 @@ struct AccountDetailSheet: View {
     let onAssignToFamily: (AccountRecord) -> Void
 
     @State private var showingNoteEditor = false
+    @State private var linkingApp: SubscribedApp?
 
     private var record: AccountRecord? {
         store.records.first { $0.id == recordID }
@@ -83,7 +84,8 @@ struct AccountDetailSheet: View {
                             AppleCooldown72hBar(
                                 endAt: r.cooldownEndAt,
                                 onStartOrReset: { store.startOrResetAccountCooldown72h(accountID: r.id) },
-                                onClear: { store.clearAccountCooldown72h(accountID: r.id) }
+                                onClear: { store.clearAccountCooldown72h(accountID: r.id) },
+                                onAdjust: { h in store.adjustAccountCooldown72h(accountID: r.id, byHours: h) }
                             )
                         }
 
@@ -113,6 +115,78 @@ struct AccountDetailSheet: View {
                                     )
                                 }
                             }
+                        }
+
+                        if r.type == .appleID {
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack {
+                                    Text("订阅的 App（点击可关联邮箱）")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                    if let bal = r.balanceDisplay {
+                                        BalancePill(text: bal)
+                                    }
+                                }
+                                if r.subscribedApps.isEmpty {
+                                    Text("未设置，点右上角「编辑」添加")
+                                        .font(.caption)
+                                        .foregroundStyle(.tertiary)
+                                } else {
+                                    SubscribedAppChipsView(
+                                        apps: r.subscribedApps,
+                                        appEmails: r.subscribedAppEmails,
+                                        onTapApp: { app in
+                                            linkingApp = app
+                                        }
+                                    )
+                                }
+                            }
+                            .padding(12)
+                            .background(Color(.secondarySystemGroupedBackground))
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                        } else {
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack {
+                                    Text("销售与订阅")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                    EmailSalePills(sale: r.saleStatus, method: r.subscriptionMethod)
+                                }
+
+                                let subs = store.appSubscriptions(forEmail: r.email)
+                                if !subs.isEmpty {
+                                    Divider()
+                                    Text("已订阅的 App（来自 Apple ID）")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                    ForEach(subs) { sub in
+                                        HStack(spacing: 8) {
+                                            SubscribedAppIconView(app: sub.app, size: 24, cornerRadius: 6.5)
+                                            VStack(alignment: .leading, spacing: 1) {
+                                                Text(sub.app.rawValue)
+                                                    .font(.caption.weight(.semibold))
+                                                Text(sub.appleIDEmail)
+                                                    .font(.system(.caption2, design: .monospaced))
+                                                    .foregroundStyle(.secondary)
+                                                    .lineLimit(1)
+                                                    .truncationMode(.middle)
+                                            }
+                                            Spacer()
+                                            Button("复制 ID") {
+                                                store.copy(sub.appleIDEmail, label: "来源 Apple ID")
+                                            }
+                                            .font(.caption2.weight(.medium))
+                                            .buttonStyle(.bordered)
+                                            .controlSize(.mini)
+                                        }
+                                    }
+                                }
+                            }
+                            .padding(12)
+                            .background(Color(.secondarySystemGroupedBackground))
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
                         }
 
                         // Always-visible Note card with quick edit & copy
@@ -222,6 +296,19 @@ struct AccountDetailSheet: View {
                         store.updateAccountNote(accountID: r.id, note: newNote)
                     }
                 }
+                .sheet(item: $linkingApp) { app in
+                    AppEmailLinkSheet(
+                        appleIDEmail: r.email,
+                        app: app,
+                        currentLinkedEmail: r.subscribedAppEmails[app.rawValue],
+                        onSelectEmail: { email in
+                            store.linkAccountSubscribedApp(accountID: r.id, app: app, toEmail: email)
+                        },
+                        onJumpToEmail: { targetEmail in
+                            store.copy(targetEmail, label: "已关联邮箱")
+                        }
+                    )
+                }
             } else {
                 Text("记录已不存在")
                     .foregroundStyle(.secondary)
@@ -275,6 +362,11 @@ struct AccountEditSheet: View {
     @State private var qAns3: String
     @State private var notes: String
     @State private var pinned: Bool
+    @State private var subscribedApps: [SubscribedApp]
+    @State private var balanceAmount: String
+    @State private var balanceCurrency: String
+    @State private var saleStatus: EmailSaleStatus
+    @State private var subscriptionMethod: EmailSubscriptionMethod
 
     init(existing: AccountRecord?) {
         self.existing = existing
@@ -298,6 +390,11 @@ struct AccountEditSheet: View {
         _qAns3 = State(initialValue: q3.answer)
         _notes = State(initialValue: rec.notes)
         _pinned = State(initialValue: rec.pinned)
+        _subscribedApps = State(initialValue: rec.subscribedApps)
+        _balanceAmount = State(initialValue: rec.balanceAmount)
+        _balanceCurrency = State(initialValue: rec.balanceCurrency)
+        _saleStatus = State(initialValue: rec.saleStatus)
+        _subscriptionMethod = State(initialValue: rec.subscriptionMethod)
     }
 
     var body: some View {
@@ -348,11 +445,52 @@ struct AccountEditSheet: View {
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                     }
+
+                    Section("销售与订阅") {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("销售状态")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Picker("销售状态", selection: $saleStatus) {
+                                ForEach(EmailSaleStatus.allCases) { st in
+                                    Text(st.rawValue).tag(st)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                        }
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("订阅方式")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Picker("订阅方式", selection: $subscriptionMethod) {
+                                ForEach(EmailSubscriptionMethod.allCases) { m in
+                                    Text(m.rawValue).tag(m)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                        }
+                    }
                 } else {
                     Section("Apple ID 地区与生日") {
                         TextField("出生日期（如 1974/6/2）", text: $birthday)
                             .font(.system(.subheadline, design: .monospaced))
                         TextField("国家 / 地区（如 土耳其）", text: $region)
+                    }
+
+                    Section {
+                        SubscribedAppPicker(selection: $subscribedApps)
+                            .padding(.vertical, 4)
+                    } header: {
+                        Text("订阅的 App（可多选）")
+                    }
+
+                    Section {
+                        BalanceEditorRow(amount: $balanceAmount, currency: $balanceCurrency, region: region)
+                    } header: {
+                        Text("剩余金额")
+                    } footer: {
+                        Text("币种留空时按地区自动显示（如土耳其 → ₺）")
                     }
 
                     Section("密保问答（可选）") {
@@ -453,7 +591,13 @@ struct AccountEditSheet: View {
             tags: existing?.tags ?? [],
             notes: notes.trimmingCharacters(in: .whitespacesAndNewlines),
             pinned: pinned,
-            updatedAt: Date()
+            updatedAt: Date(),
+            subscribedApps: type == .appleID ? subscribedApps : [],
+            balanceAmount: type == .appleID ? RegionHelper.normalizeAmount(balanceAmount) : "",
+            balanceCurrency: type == .appleID ? balanceCurrency.trimmingCharacters(in: .whitespacesAndNewlines) : "",
+            saleStatus: type == .email ? saleStatus : .unsold,
+            subscriptionMethod: type == .email ? subscriptionMethod : .unset,
+            subscribedAppEmails: type == .appleID ? (existing?.subscribedAppEmails ?? [:]) : [:]
         ).sanitized
 
         store.saveAccount(record)

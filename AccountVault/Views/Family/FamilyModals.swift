@@ -9,6 +9,7 @@ struct FamilyAppleDetailSheet: View {
     let onEditGroup: () -> Void
 
     @State private var showingAppleNoteEditor = false
+    @State private var linkingApp: SubscribedApp?
 
     private func masked(_ s: String) -> String {
         guard !s.isEmpty else { return "—" }
@@ -29,8 +30,38 @@ struct FamilyAppleDetailSheet: View {
                     AppleCooldown72hBar(
                         endAt: apple.cooldownEndAt,
                         onStartOrReset: { store.startOrResetFamilyCooldown72h(groupID: currentGroup.id) },
-                        onClear: { store.clearFamilyCooldown72h(groupID: currentGroup.id) }
+                        onClear: { store.clearFamilyCooldown72h(groupID: currentGroup.id) },
+                        onAdjust: { h in store.adjustFamilyCooldown72h(groupID: currentGroup.id, byHours: h) }
                     )
+
+                    // 订阅的 App 与剩余金额
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("订阅的 App（点击可关联邮箱）")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            if let bal = apple.balanceDisplay {
+                                BalancePill(text: bal)
+                            }
+                        }
+                        if apple.subscribedApps.isEmpty {
+                            Text("未设置，点下方「编辑整组」添加")
+                                .font(.caption)
+                                .foregroundStyle(.tertiary)
+                        } else {
+                            SubscribedAppChipsView(
+                                apps: apple.subscribedApps,
+                                appEmails: apple.subscribedAppEmails,
+                                onTapApp: { app in
+                                    linkingApp = app
+                                }
+                            )
+                        }
+                    }
+                    .padding(12)
+                    .background(Color(.secondarySystemGroupedBackground))
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
 
                     // Apple ID Note Card
                     HStack(alignment: .top, spacing: 10) {
@@ -106,6 +137,19 @@ struct FamilyAppleDetailSheet: View {
                 ) { newNote in
                     store.updateFamilyAppleNote(groupID: currentGroup.id, note: newNote)
                 }
+            }
+            .sheet(item: $linkingApp) { app in
+                AppEmailLinkSheet(
+                    appleIDEmail: apple.email,
+                    app: app,
+                    currentLinkedEmail: apple.subscribedAppEmails[app.rawValue],
+                    onSelectEmail: { email in
+                        store.linkFamilySubscribedApp(groupID: currentGroup.id, app: app, toEmail: email)
+                    },
+                    onJumpToEmail: { targetEmail in
+                        store.copy(targetEmail, label: "已关联邮箱")
+                    }
+                )
             }
         }
     }
@@ -183,6 +227,11 @@ struct FamilyEditSheet: View {
     @State private var planType: FamilyPlanType
     @State private var groupName: String
     @State private var groupNotes: String
+    @State private var subscriptionSource: FamilySubscriptionSource
+    @State private var cardNumber: String
+    @State private var renewalDate: String
+    @State private var subscriberEmail: String
+    @State private var groupSubscribedApp: SubscribedApp?
 
     @State private var appleEmail: String
     @State private var applePassword: String
@@ -191,6 +240,10 @@ struct FamilyEditSheet: View {
     @State private var appleNotes: String
     @State private var appleSecurityQuestions: [SecurityQuestion]
     @State private var appleCooldownEndAt: Date?
+    @State private var appleSubscribedApps: [SubscribedApp]
+    @State private var appleBalanceAmount: String
+    @State private var appleBalanceCurrency: String
+    @State private var appleSubscribedAppEmails: [String: String]
 
     @State private var masterEmail: String
     @State private var masterPassword: String
@@ -215,7 +268,11 @@ struct FamilyEditSheet: View {
                     birthday: a.birthday,
                     region: a.region,
                     cooldownEndAt: a.cooldownEndAt,
-                    notes: a.notes
+                    notes: a.notes,
+                    subscribedApps: a.subscribedApps,
+                    balanceAmount: a.balanceAmount,
+                    balanceCurrency: a.balanceCurrency,
+                    subscribedAppEmails: a.subscribedAppEmails
                 )
             }
             if let m = prefillMasterRecord {
@@ -233,6 +290,18 @@ struct FamilyEditSheet: View {
         _planType = State(initialValue: grp.planType)
         _groupName = State(initialValue: grp.name)
         _groupNotes = State(initialValue: grp.notes)
+        _subscriptionSource = State(initialValue: grp.subscriptionSource)
+        _cardNumber = State(initialValue: grp.cardNumber)
+        _renewalDate = State(initialValue: grp.renewalDate)
+        let initialSubscriber: String = {
+            switch grp.resolvedSubscriberTarget {
+            case .master: return grp.masterAccount.email
+            case .member(let idx) where grp.members.indices.contains(idx): return grp.members[idx].email
+            default: return grp.subscriberEmail
+            }
+        }()
+        _subscriberEmail = State(initialValue: initialSubscriber)
+        _groupSubscribedApp = State(initialValue: grp.resolvedSubscribedApp)
 
         _appleEmail = State(initialValue: grp.appleID.email)
         _applePassword = State(initialValue: grp.appleID.password)
@@ -241,6 +310,10 @@ struct FamilyEditSheet: View {
         _appleNotes = State(initialValue: grp.appleID.notes)
         _appleSecurityQuestions = State(initialValue: grp.appleID.securityQuestions)
         _appleCooldownEndAt = State(initialValue: grp.appleID.cooldownEndAt)
+        _appleSubscribedApps = State(initialValue: grp.appleID.subscribedApps)
+        _appleBalanceAmount = State(initialValue: grp.appleID.balanceAmount)
+        _appleBalanceCurrency = State(initialValue: grp.appleID.balanceCurrency)
+        _appleSubscribedAppEmails = State(initialValue: grp.appleID.subscribedAppEmails)
 
         _masterEmail = State(initialValue: grp.masterAccount.email)
         _masterPassword = State(initialValue: grp.masterAccount.password)
@@ -309,6 +382,24 @@ struct FamilyEditSheet: View {
                         }
                         .pickerStyle(.segmented)
 
+                        HStack(spacing: 8) {
+                            Picker("订阅方式", selection: $subscriptionSource) {
+                                ForEach(FamilySubscriptionSource.allCases) { src in
+                                    Text(src.rawValue).tag(src)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+
+                            TextField("订阅续费(如1221)", text: $renewalDate)
+                                .font(.system(.subheadline, design: .monospaced))
+                                .frame(width: 128)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
+                                .background(Color(.systemBackground))
+                                .clipShape(RoundedRectangle(cornerRadius: 10))
+                                .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color(.separator).opacity(0.5), lineWidth: 0.8))
+                        }
+
                         TextField("家庭组名称 / 续费日期（如 5x长期续费1221）", text: $groupName)
                             .font(.subheadline)
                             .padding(.horizontal, 12)
@@ -330,80 +421,149 @@ struct FamilyEditSheet: View {
                     .background(Color(.secondarySystemGroupedBackground))
                     .clipShape(RoundedRectangle(cornerRadius: 14))
 
-                    // Layer 1: Subscribing Apple ID (with One-Tap Paste & Pick from Vault)
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack(spacing: 6) {
-                            Text("① 订阅 Apple ID")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.green)
-                            Spacer()
-                            sectionQuickButton("粘贴导入", icon: "doc.on.clipboard", tint: .green) {
-                                pasteAppleIDFromClipboard()
-                            }
-                            sectionQuickButton("账号库选", icon: "tray.and.arrow.down", tint: .accentColor) {
-                                activePicker = .appleID
-                            }
-                        }
-
-                        CopyableTextFieldRow(placeholder: "Apple ID 邮箱", text: $appleEmail, copyLabel: "Apple ID 账号") { v, l in
-                            store.copy(v, label: l)
-                        }
-
-                        CopyableTextFieldRow(placeholder: "Apple ID 密码", text: $applePassword, copyLabel: "Apple ID 密码") { v, l in
-                            store.copy(v, label: l)
-                        }
-
-                        HStack(spacing: 8) {
-                            TextField("生日 (如 1974/6/2)", text: $appleBirthday)
-                                .font(.system(.subheadline, design: .monospaced))
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 8)
-                                .background(Color(.systemBackground))
-                                .clipShape(RoundedRectangle(cornerRadius: 10))
-                                .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color(.separator).opacity(0.5), lineWidth: 0.8))
-
-                            TextField("国家/地区 (如 土耳其)", text: $appleRegion)
-                                .font(.subheadline)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 8)
-                                .background(Color(.systemBackground))
-                                .clipShape(RoundedRectangle(cornerRadius: 10))
-                                .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color(.separator).opacity(0.5), lineWidth: 0.8))
-                        }
-
-                        TextField("Apple ID 备注（可选）", text: $appleNotes)
-                            .font(.caption)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 8)
-                            .background(Color(.systemBackground))
-                            .clipShape(RoundedRectangle(cornerRadius: 10))
-                            .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color(.separator).opacity(0.5), lineWidth: 0.8))
-
-                        if !appleSecurityQuestions.isEmpty {
+                    // Layer 1: Subscription Source (Apple ID or Card)
+                    if subscriptionSource == .card {
+                        VStack(alignment: .leading, spacing: 10) {
                             HStack(spacing: 6) {
-                                Image(systemName: "checkmark.shield.fill")
-                                    .font(.caption2)
-                                    .foregroundStyle(.green)
-                                Text("已关联 \(appleSecurityQuestions.count) 条密保问答（保存时自动保留）")
+                                Text("① 卡订阅信息")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.purple)
+                                Spacer()
+                            }
+
+                            CopyableTextFieldRow(placeholder: "卡号（如 Visa •••• 8842 或完整卡号）", text: $cardNumber, copyLabel: "订阅卡号") { v, l in
+                                store.copy(v, label: l)
+                            }
+
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("订阅 App 图标（单选，显示在订阅邮箱行）")
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
+                                SingleSubscribedAppPicker(selection: $groupSubscribedApp)
                             }
                         }
+                        .padding(12)
+                        .background(Color(.secondarySystemGroupedBackground))
+                        .overlay(alignment: .leading) {
+                            Rectangle().fill(Color.purple).frame(width: 3.5)
+                        }
+                        .clipShape(RoundedRectangle(cornerRadius: 14))
+                    } else {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack(spacing: 6) {
+                                Text("① 订阅 Apple ID")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.green)
+                                Spacer()
+                                sectionQuickButton("粘贴导入", icon: "doc.on.clipboard", tint: .green) {
+                                    pasteAppleIDFromClipboard()
+                                }
+                                sectionQuickButton("账号库选", icon: "tray.and.arrow.down", tint: .accentColor) {
+                                    activePicker = .appleID
+                                }
+                            }
+
+                            CopyableTextFieldRow(placeholder: "Apple ID 邮箱", text: $appleEmail, copyLabel: "Apple ID 账号") { v, l in
+                                store.copy(v, label: l)
+                            }
+
+                            CopyableTextFieldRow(placeholder: "Apple ID 密码", text: $applePassword, copyLabel: "Apple ID 密码") { v, l in
+                                store.copy(v, label: l)
+                            }
+
+                            HStack(spacing: 8) {
+                                TextField("生日 (如 1974/6/2)", text: $appleBirthday)
+                                    .font(.system(.subheadline, design: .monospaced))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 8)
+                                    .background(Color(.systemBackground))
+                                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color(.separator).opacity(0.5), lineWidth: 0.8))
+
+                                TextField("国家/地区 (如 土耳其)", text: $appleRegion)
+                                    .font(.subheadline)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 8)
+                                    .background(Color(.systemBackground))
+                                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color(.separator).opacity(0.5), lineWidth: 0.8))
+                            }
+
+                            TextField("Apple ID 备注（可选）", text: $appleNotes)
+                                .font(.caption)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 8)
+                                .background(Color(.systemBackground))
+                                .clipShape(RoundedRectangle(cornerRadius: 10))
+                                .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color(.separator).opacity(0.5), lineWidth: 0.8))
+
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("本家庭组订阅 App（单选，家庭组仅显示 1 个）")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                SingleSubscribedAppPicker(selection: $groupSubscribedApp)
+                            }
+
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("剩余金额（币种留空按地区显示）")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                BalanceEditorRow(amount: $appleBalanceAmount, currency: $appleBalanceCurrency, region: appleRegion)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 8)
+                                    .background(Color(.systemBackground))
+                                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color(.separator).opacity(0.5), lineWidth: 0.8))
+                            }
+
+                            if !appleSecurityQuestions.isEmpty {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "checkmark.shield.fill")
+                                        .font(.caption2)
+                                        .foregroundStyle(.green)
+                                    Text("已关联 \(appleSecurityQuestions.count) 条密保问答（保存时自动保留）")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                        .padding(12)
+                        .background(Color(.secondarySystemGroupedBackground))
+                        .overlay(alignment: .leading) {
+                            Rectangle().fill(Color.green).frame(width: 3.5)
+                        }
+                        .clipShape(RoundedRectangle(cornerRadius: 14))
                     }
-                    .padding(12)
-                    .background(Color(.secondarySystemGroupedBackground))
-                    .overlay(alignment: .leading) {
-                        Rectangle().fill(Color.green).frame(width: 3.5)
-                    }
-                    .clipShape(RoundedRectangle(cornerRadius: 14))
 
                     // Layer 2: Master Subscription Email (with One-Tap Paste & Pick from Vault)
                     VStack(alignment: .leading, spacing: 10) {
+                        let masterTrim = masterEmail.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let isMasterSub = !masterTrim.isEmpty && subscriberEmail.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == masterTrim.lowercased()
                         HStack(spacing: 6) {
-                            Text("② 会员主账号（管理员）")
+                            Text("② 会员主账号（母号）")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.orange)
                             Spacer()
+                            Button {
+                                if !masterTrim.isEmpty {
+                                    subscriberEmail = masterTrim
+                                }
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "crown.fill")
+                                        .font(.caption2)
+                                    Text(isMasterSub ? "订阅号" : "设为订阅")
+                                        .font(.caption2.weight(.semibold))
+                                }
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 4)
+                                .background(isMasterSub ? Color.yellow.opacity(0.26) : Color(.tertiarySystemFill))
+                                .foregroundStyle(isMasterSub ? Color(red: 0.80, green: 0.48, blue: 0.0) : .secondary)
+                                .clipShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(masterTrim.isEmpty)
+
                             sectionQuickButton("粘贴导入", icon: "doc.on.clipboard", tint: .orange) {
                                 pasteMasterFromClipboard()
                             }
@@ -498,6 +658,24 @@ struct FamilyEditSheet: View {
                                         .background(Color(.systemBackground))
                                         .clipShape(RoundedRectangle(cornerRadius: 9))
                                         .overlay(RoundedRectangle(cornerRadius: 9).stroke(Color(.separator).opacity(0.5), lineWidth: 0.8))
+
+                                    Button {
+                                        let em = memberSlots[idx].email.trimmingCharacters(in: .whitespacesAndNewlines)
+                                        if !em.isEmpty { subscriberEmail = em }
+                                    } label: {
+                                        let em = memberSlots[idx].email.trimmingCharacters(in: .whitespacesAndNewlines)
+                                        let isSub = !em.isEmpty && subscriberEmail.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == em.lowercased()
+                                        Image(systemName: "crown.fill")
+                                            .font(.caption2)
+                                            .padding(.horizontal, 7)
+                                            .padding(.vertical, 8)
+                                            .background(isSub ? Color.yellow.opacity(0.26) : Color(.tertiarySystemFill))
+                                            .foregroundStyle(isSub ? Color(red: 0.80, green: 0.48, blue: 0.0) : .secondary)
+                                            .clipShape(RoundedRectangle(cornerRadius: 9))
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(memberSlots[idx].email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                    .accessibilityLabel("设为订阅会员号")
 
                                     Button {
                                         activePicker = .singleSlot(idx)
@@ -744,6 +922,13 @@ struct FamilyEditSheet: View {
             appleSecurityQuestions = a.securityQuestions
             appleNotes = a.notes
             appleCooldownEndAt = a.cooldownEndAt
+            appleSubscribedApps = a.subscribedApps
+            appleBalanceAmount = a.balanceAmount
+            appleBalanceCurrency = a.balanceCurrency
+            appleSubscribedAppEmails = a.subscribedAppEmails
+            if groupSubscribedApp == nil {
+                groupSubscribedApp = a.subscribedApps.first
+            }
             store.showToast("已填入 Apple ID：\(a.email)")
 
         case .masterEmail:
@@ -819,13 +1004,18 @@ struct FamilyEditSheet: View {
         let cleanRegion = appleRegion.trimmingCharacters(in: .whitespacesAndNewlines)
         let fallbackName = cleanRegion.isEmpty ? "\(planType.displayName)家庭组" : "\(planType.displayName) \(cleanRegion)家庭组"
         let finalName = cleanName.isEmpty ? fallbackName : cleanName
-        let ren = SmartParser.firstMatch(finalName, pattern: #"(\d{8}|\d{4})"#, group: 1) ?? ""
+        let cleanRenewal = renewalDate.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ren = cleanRenewal.isEmpty ? (SmartParser.firstMatch(finalName, pattern: #"(\d{8}|\d{4})"#, group: 1) ?? "") : cleanRenewal
 
         let group = FamilyGroup(
             id: existing?.id ?? UUID(),
             name: finalName,
             planType: planType,
             renewalDate: ren,
+            subscriptionSource: subscriptionSource,
+            cardNumber: cardNumber.trimmingCharacters(in: .whitespacesAndNewlines),
+            subscriberEmail: subscriberEmail.trimmingCharacters(in: .whitespacesAndNewlines),
+            subscribedApp: groupSubscribedApp,
             maxMembers: max(1, max(memberSlots.count, filledMembers.count)),
             appleID: FamilyAppleID(
                 email: appleEmail.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -834,7 +1024,11 @@ struct FamilyEditSheet: View {
                 birthday: appleBirthday.trimmingCharacters(in: .whitespacesAndNewlines),
                 region: cleanRegion,
                 cooldownEndAt: appleCooldownEndAt,
-                notes: appleNotes.trimmingCharacters(in: .whitespacesAndNewlines)
+                notes: appleNotes.trimmingCharacters(in: .whitespacesAndNewlines),
+                subscribedApps: appleSubscribedApps,
+                balanceAmount: RegionHelper.normalizeAmount(appleBalanceAmount),
+                balanceCurrency: appleBalanceCurrency.trimmingCharacters(in: .whitespacesAndNewlines),
+                subscribedAppEmails: SubscribedApp.sanitizeEmailMap(appleSubscribedAppEmails, allowedApps: appleSubscribedApps)
             ),
             masterAccount: FamilyMasterAccount(
                 email: masterEmail.trimmingCharacters(in: .whitespacesAndNewlines),

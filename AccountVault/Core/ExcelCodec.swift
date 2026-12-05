@@ -10,37 +10,49 @@ enum ExcelCodec {
     static let accountHeaders: [String] = [
         "类型", "账号邮箱", "密码", "2FA密钥", "辅助邮箱",
         "密保1(朋友)", "密保2(工作)", "密保3(父母)", "出生日期",
-        "国家地区", "状态", "置顶", "标签", "备注", "72h开放时间"
+        "国家地区", "状态", "置顶", "标签", "备注", "72h开放时间",
+        "订阅App", "剩余金额", "币种", "销售状态", "订阅方式"
     ]
 
     static let familyHeaders: [String] = [
-        "角色", "账号信息", "到期/续费备注", "到期状态", "72h限购开放", "套餐类型", "账号备注", "家庭组备注"
+        "角色", "账号信息", "到期/续费备注", "到期状态", "72h限购开放", "套餐类型", "账号备注", "家庭组备注",
+        "订阅App", "剩余金额", "币种"
     ]
+
+    private static func accountRow(_ r: AccountRecord) -> [String] {
+        let clean = r.sanitized
+        let q1 = clean.securityQuestions.indices.contains(0) ? "\(clean.securityQuestions[0].label)：\(clean.securityQuestions[0].answer)" : ""
+        let q2 = clean.securityQuestions.indices.contains(1) ? "\(clean.securityQuestions[1].label)：\(clean.securityQuestions[1].answer)" : ""
+        let q3 = clean.securityQuestions.indices.contains(2) ? "\(clean.securityQuestions[2].label)：\(clean.securityQuestions[2].answer)" : ""
+        let isApple = clean.type == .appleID
+        return [
+            isApple ? "Apple ID" : "邮箱",
+            clean.email,
+            clean.password,
+            clean.hasTOTP ? TOTPGenerator.formatGrouped(clean.effectiveTOTPSecret) : "",
+            clean.effectiveRecoveryEmail,
+            q1, q2, q3,
+            clean.birthday,
+            clean.region,
+            clean.status.rawValue,
+            clean.pinned ? "是" : "否",
+            clean.tags.joined(separator: ","),
+            clean.notes,
+            isApple ? Cooldown72hHelper.formatStorageDate(clean.cooldownEndAt) : "",
+            isApple ? SubscribedApp.formatWithEmails(clean.subscribedApps, emails: clean.subscribedAppEmails) : "",
+            isApple ? clean.balanceAmount : "",
+            isApple ? clean.balanceCurrency : "",
+            isApple ? "" : clean.saleStatus.rawValue,
+            isApple ? "" : clean.subscriptionMethod.rawValue
+        ]
+    }
 
     // MARK: - Export UTF-8 BOM CSV (Excel-safe Chinese encoding)
 
     static func exportAccountsCSV(records: [AccountRecord]) -> Data {
         var rows: [[String]] = [accountHeaders]
         for r in records {
-            let clean = r.sanitized
-            let q1 = clean.securityQuestions.indices.contains(0) ? "\(clean.securityQuestions[0].label)：\(clean.securityQuestions[0].answer)" : ""
-            let q2 = clean.securityQuestions.indices.contains(1) ? "\(clean.securityQuestions[1].label)：\(clean.securityQuestions[1].answer)" : ""
-            let q3 = clean.securityQuestions.indices.contains(2) ? "\(clean.securityQuestions[2].label)：\(clean.securityQuestions[2].answer)" : ""
-            rows.append([
-                clean.type == .appleID ? "Apple ID" : "邮箱",
-                clean.email,
-                clean.password,
-                clean.hasTOTP ? TOTPGenerator.formatGrouped(clean.effectiveTOTPSecret) : "",
-                clean.effectiveRecoveryEmail,
-                q1, q2, q3,
-                clean.birthday,
-                clean.region,
-                clean.status.rawValue,
-                clean.pinned ? "是" : "否",
-                clean.tags.joined(separator: ","),
-                clean.notes,
-                clean.type == .appleID ? Cooldown72hHelper.formatStorageDate(clean.cooldownEndAt) : ""
-            ])
+            rows.append(accountRow(r))
         }
         let body = rows.map { $0.map(escapeCSVCell).joined(separator: ",") }.joined(separator: "\r\n")
         return Data(("\u{FEFF}" + body).utf8)
@@ -76,7 +88,10 @@ enum ExcelCodec {
                 Cooldown72hHelper.formatStorageDate(g.appleID.cooldownEndAt),
                 g.planType.rawValue,
                 g.appleID.notes,
-                g.notes
+                g.notes,
+                SubscribedApp.formatWithEmails(g.appleID.subscribedApps, emails: g.appleID.subscribedAppEmails),
+                g.appleID.balanceAmount,
+                g.appleID.balanceCurrency
             ])
             familyStyles.append(2) // Green fill
 
@@ -95,7 +110,8 @@ enum ExcelCodec {
                 "",
                 "",
                 g.masterAccount.notes,
-                ""
+                "",
+                "", "", ""
             ])
             familyStyles.append(3) // Amber fill
 
@@ -103,49 +119,31 @@ enum ExcelCodec {
                 if i < g.members.count, !g.members[i].email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     let m = g.members[i]
                     let exp = ExpiryDateHelper.parse(m.expiry)
-                    familyRows.append(["子账号 #\(i + 1)", m.email, m.expiry, exp.badgeText, "", "", m.note, ""])
+                    familyRows.append(["子账号 #\(i + 1)", m.email, m.expiry, exp.badgeText, "", "", m.note, "", "", "", ""])
                 } else {
-                    familyRows.append(["子账号 #\(i + 1)", "（空车位）", "", "可上车", "", "", "", ""])
+                    familyRows.append(["子账号 #\(i + 1)", "（空车位）", "", "可上车", "", "", "", "", "", "", ""])
                 }
                 familyStyles.append(0)
             }
-            familyRows.append(["", "", "", "", "", "", "", ""])
+            familyRows.append(["", "", "", "", "", "", "", "", "", "", ""])
             familyStyles.append(0)
         }
 
         let familySheetXML = buildWorksheetXML(
             rows: familyRows,
-            colWidths: [18, 66, 22, 18, 22, 10, 24, 26],
+            colWidths: [18, 66, 22, 18, 22, 10, 24, 26, 30, 12, 8],
             styleForRow: { rIdx in rIdx < familyStyles.count ? familyStyles[rIdx] : 0 }
         )
 
         // Sheet 2: 账号与AppleID
         var accountRows: [[String]] = [accountHeaders]
         for r in records {
-            let clean = r.sanitized
-            let q1 = clean.securityQuestions.indices.contains(0) ? "\(clean.securityQuestions[0].label)：\(clean.securityQuestions[0].answer)" : ""
-            let q2 = clean.securityQuestions.indices.contains(1) ? "\(clean.securityQuestions[1].label)：\(clean.securityQuestions[1].answer)" : ""
-            let q3 = clean.securityQuestions.indices.contains(2) ? "\(clean.securityQuestions[2].label)：\(clean.securityQuestions[2].answer)" : ""
-            accountRows.append([
-                clean.type == .appleID ? "Apple ID" : "邮箱",
-                clean.email,
-                clean.password,
-                clean.hasTOTP ? TOTPGenerator.formatGrouped(clean.effectiveTOTPSecret) : "",
-                clean.effectiveRecoveryEmail,
-                q1, q2, q3,
-                clean.birthday,
-                clean.region,
-                clean.status.rawValue,
-                clean.pinned ? "是" : "否",
-                clean.tags.joined(separator: ","),
-                clean.notes,
-                clean.type == .appleID ? Cooldown72hHelper.formatStorageDate(clean.cooldownEndAt) : ""
-            ])
+            accountRows.append(accountRow(r))
         }
 
         let accountSheetXML = buildWorksheetXML(
             rows: accountRows,
-            colWidths: [11, 30, 18, 38, 26, 16, 16, 16, 13, 11, 10, 8, 14, 22, 22],
+            colWidths: [11, 30, 18, 38, 26, 16, 16, 16, 13, 11, 10, 8, 14, 22, 22, 30, 12, 8, 10, 10],
             styleForRow: { rIdx in rIdx == 0 ? 1 : 0 }
         )
 
@@ -276,6 +274,9 @@ enum ExcelCodec {
             let colPlan = row.indices.contains(5) ? row[5].trimmingCharacters(in: .whitespacesAndNewlines) : ""
             let colItemNote = row.indices.contains(6) ? row[6].trimmingCharacters(in: .whitespacesAndNewlines) : ""
             let colGroupNote = row.indices.contains(7) ? row[7].trimmingCharacters(in: .whitespacesAndNewlines) : ""
+            let colApps = row.indices.contains(8) ? row[8].trimmingCharacters(in: .whitespacesAndNewlines) : ""
+            let colBalance = row.indices.contains(9) ? row[9].trimmingCharacters(in: .whitespacesAndNewlines) : ""
+            let colCurrency = row.indices.contains(10) ? row[10].trimmingCharacters(in: .whitespacesAndNewlines) : ""
 
             if role.contains("Apple ID") || role.contains("订阅") {
                 if let g = current { groups.append(g) }
@@ -286,6 +287,8 @@ enum ExcelCodec {
                     ?? FamilyPlanType.infer(from: groupName)
                 let parsedMaxSlots = SmartParser.firstMatch(colStatus, pattern: #"\d+/(\d+)"#, group: 1).flatMap(Int.init) ?? 5
                 let appleNote = !colItemNote.isEmpty ? colItemNote : (parsedApple?.notes ?? "")
+
+                let parsedAppsAndEmails = SubscribedApp.parseListWithEmails(colApps)
 
                 current = FamilyGroup(
                     name: groupName,
@@ -299,7 +302,11 @@ enum ExcelCodec {
                         birthday: parsedApple?.birthday ?? "",
                         region: parsedApple?.region ?? "",
                         cooldownEndAt: Cooldown72hHelper.parseStorageDate(colCooldown),
-                        notes: appleNote
+                        notes: appleNote,
+                        subscribedApps: parsedAppsAndEmails.apps,
+                        balanceAmount: RegionHelper.normalizeAmount(colBalance),
+                        balanceCurrency: colCurrency,
+                        subscribedAppEmails: parsedAppsAndEmails.emails
                     ),
                     masterAccount: FamilyMasterAccount(),
                     members: [],
@@ -361,6 +368,7 @@ enum ExcelCodec {
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty }
             let cooldownEndAt = isApple ? Cooldown72hHelper.parseStorageDate(col(row, "72h开放时间")) : nil
+            let parsedAppsAndEmails = isApple ? SubscribedApp.parseListWithEmails(col(row, "订阅App")) : (apps: [], emails: [:])
 
             return AccountRecord(
                 type: isApple ? .appleID : .email,
@@ -376,7 +384,13 @@ enum ExcelCodec {
                 tags: tags,
                 notes: col(row, "备注"),
                 pinned: col(row, "置顶") == "是",
-                updatedAt: Date()
+                updatedAt: Date(),
+                subscribedApps: parsedAppsAndEmails.apps,
+                balanceAmount: isApple ? RegionHelper.normalizeAmount(col(row, "剩余金额")) : "",
+                balanceCurrency: isApple ? col(row, "币种") : "",
+                saleStatus: EmailSaleStatus(rawValue: col(row, "销售状态")) ?? .unsold,
+                subscriptionMethod: EmailSubscriptionMethod(rawValue: col(row, "订阅方式")) ?? .unset,
+                subscribedAppEmails: parsedAppsAndEmails.emails
             ).sanitized
         }
     }

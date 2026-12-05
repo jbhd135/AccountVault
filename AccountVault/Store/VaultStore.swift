@@ -11,10 +11,21 @@ enum DuplicateImportStrategy: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+
 @MainActor
 final class VaultStore: ObservableObject {
-    @Published var records: [AccountRecord] = []
-    @Published var familyGroups: [FamilyGroup] = []
+    @Published var records: [AccountRecord] = [] {
+        didSet {
+            recordEmailIndexCache = nil
+            emailAppSubIndexCache = nil
+        }
+    }
+    @Published var familyGroups: [FamilyGroup] = [] {
+        didSet {
+            familyUsageIndexCache = nil
+            emailAppSubIndexCache = nil
+        }
+    }
     @Published var settings: VaultSettings = VaultSettings()
     @Published var hideSecrets: Bool = true
     @Published var isLocked: Bool = false
@@ -38,6 +49,11 @@ final class VaultStore: ObservableObject {
     private var cloudSaltBase64: String?
     private var toastTask: Task<Void, Never>?
     private var autoCloudSyncTask: Task<Void, Never>?
+
+    // 邮箱索引缓存：数据变化时自动失效，避免列表渲染时反复线性扫描
+    private var recordEmailIndexCache: [String: AccountRecord]?
+    private var familyUsageIndexCache: [String: [FamilyUsageMatch]]?
+    private var emailAppSubIndexCache: [String: [EmailAppSubscription]]?
 
     init() {
         let db = storage.loadDatabase()
@@ -415,23 +431,73 @@ final class VaultStore: ObservableObject {
         familyGroups.filter { $0.expiryStats.urgent > 0 }.count
     }
 
+    /// 跨组解析指定邮箱在家庭组中的父子角色与槽位索引（纯逻辑，供单测使用）
+    nonisolated static func resolveFamilyUsages(forEmail email: String, in groups: [FamilyGroup]) -> [FamilyUsageMatch] {
+        FamilyHierarchyIndex.resolve(forEmail: email, in: groups)
+    }
+
+    func familyUsages(forEmail email: String) -> [FamilyUsageMatch] {
+        let key = FamilyHierarchyIndex.normalizedEmailKey(email)
+        guard !key.isEmpty else { return [] }
+        if familyUsageIndexCache == nil {
+            familyUsageIndexCache = FamilyHierarchyIndex.build(familyGroups)
+        }
+        return familyUsageIndexCache?[key] ?? []
+    }
+
     func familyUsageLabels(forEmail email: String) -> [String] {
-        let target = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !target.isEmpty else { return [] }
-        var hits: [String] = []
+        familyUsages(forEmail: email).map(\.displayLabel)
+    }
+
+    func isEmailInAnyFamily(_ email: String) -> Bool {
+        !familyUsages(forEmail: email).isEmpty
+    }
+
+    func findRecord(byEmail email: String) -> AccountRecord? {
+        let key = FamilyHierarchyIndex.normalizedEmailKey(email)
+        guard !key.isEmpty else { return nil }
+        if recordEmailIndexCache == nil {
+            var index: [String: AccountRecord] = [:]
+            for r in records {
+                let k = FamilyHierarchyIndex.normalizedEmailKey(r.email)
+                if !k.isEmpty && index[k] == nil {
+                    index[k] = r
+                }
+            }
+            recordEmailIndexCache = index
+        }
+        return recordEmailIndexCache?[key]
+    }
+
+    func appSubscriptions(forEmail email: String) -> [EmailAppSubscription] {
+        let key = FamilyHierarchyIndex.normalizedEmailKey(email)
+        guard !key.isEmpty else { return [] }
+        if emailAppSubIndexCache == nil {
+            emailAppSubIndexCache = FamilyHierarchyIndex.buildEmailAppSubscriptions(records: records, groups: familyGroups)
+        }
+        return emailAppSubIndexCache?[key] ?? []
+    }
+
+    /// 供「关联订阅邮箱」弹窗挑选的候选邮箱（涵盖账号库邮箱与家庭组主号，不铺开子账号，按小写去重）
+    var allLinkableEmailCandidates: [(email: String, subtitle: String)] {
+        var seen: [String: (email: String, subtitle: String)] = [:]
+        for r in records where r.type == .email {
+            let trimmed = r.email.trimmingCharacters(in: .whitespacesAndNewlines)
+            let key = FamilyHierarchyIndex.normalizedEmailKey(trimmed)
+            guard !key.isEmpty, seen[key] == nil else { continue }
+            let usages = familyUsages(forEmail: trimmed)
+            let roleDesc = usages.first.map { "\($0.planType.rawValue)·\($0.shortRoleLabel)" } ?? RegionHelper.emailProvider(for: trimmed)
+            seen[key] = (trimmed, roleDesc)
+        }
         for g in familyGroups {
-            let groupTitle = "\(g.planType.rawValue) · \(g.name.isEmpty ? "家庭组" : g.name)"
-            if g.appleID.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == target {
-                hits.append("\(groupTitle)（订阅ID）")
-            }
-            if g.masterAccount.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == target {
-                hits.append("\(groupTitle)（主号）")
-            }
-            if g.members.contains(where: { $0.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == target }) {
-                hits.append("\(groupTitle)（子账号）")
+            let groupTitle = g.name.isEmpty ? g.planType.rawValue : g.name
+            let masterTrimmed = g.masterAccount.email.trimmingCharacters(in: .whitespacesAndNewlines)
+            let masterKey = FamilyHierarchyIndex.normalizedEmailKey(masterTrimmed)
+            if !masterKey.isEmpty, seen[masterKey] == nil {
+                seen[masterKey] = (masterTrimmed, "\(groupTitle) · 主号")
             }
         }
-        return hits
+        return seen.values.sorted { $0.email.lowercased() < $1.email.lowercased() }
     }
 
     var totpSources: [(id: String, title: String, subtitle: String, secret: String)] {
@@ -572,8 +638,23 @@ final class VaultStore: ObservableObject {
                     if clean.notes.isEmpty {
                         clean.notes = records[existingIdx].notes
                     }
-                    if clean.type == .appleID && clean.cooldownEndAt == nil {
-                        clean.cooldownEndAt = records[existingIdx].cooldownEndAt
+                    if clean.type == .appleID {
+                        if clean.cooldownEndAt == nil {
+                            clean.cooldownEndAt = records[existingIdx].cooldownEndAt
+                        }
+                        if clean.subscribedApps.isEmpty {
+                            clean.subscribedApps = records[existingIdx].subscribedApps
+                        }
+                        if clean.balanceAmount.isEmpty {
+                            clean.balanceAmount = records[existingIdx].balanceAmount
+                            clean.balanceCurrency = records[existingIdx].balanceCurrency
+                        }
+                        if clean.subscribedAppEmails.isEmpty {
+                            clean.subscribedAppEmails = SubscribedApp.sanitizeEmailMap(
+                                records[existingIdx].subscribedAppEmails,
+                                allowedApps: clean.subscribedApps
+                            )
+                        }
                     }
                     deletedRecordIDs.removeValue(forKey: clean.id.uuidString)
                     records[existingIdx] = clean
@@ -599,6 +680,14 @@ final class VaultStore: ObservableObject {
         var clean = group
         clean.updatedAt = Date()
         clean.masterAccount.totpSecret = TOTPGenerator.normalizeBase32(clean.masterAccount.totpSecret)
+        if clean.subscriptionSource == .appleID, let app = clean.resolvedSubscribedApp {
+            clean.appleID.subscribedApps = SubscribedApp.normalized(clean.appleID.subscribedApps + [app])
+            let subEmail = clean.resolvedSubscriberEmail
+            if !subEmail.isEmpty {
+                clean.appleID.subscribedAppEmails[app.rawValue] = subEmail
+            }
+            mergeGroupAppIntoVaultAppleID(appleEmail: clean.appleID.email, app: app, subscriberEmail: subEmail, now: clean.updatedAt)
+        }
         deletedFamilyGroupIDs.removeValue(forKey: clean.id.uuidString)
         if let idx = familyGroups.firstIndex(where: { $0.id == clean.id }) {
             familyGroups[idx] = clean
@@ -608,6 +697,19 @@ final class VaultStore: ObservableObject {
             showToast("已创建家庭组")
         }
         persist()
+    }
+
+    private func mergeGroupAppIntoVaultAppleID(appleEmail: String, app: SubscribedApp, subscriberEmail: String, now: Date) {
+        let appleKey = appleEmail.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !appleKey.isEmpty else { return }
+        for i in records.indices where records[i].type == .appleID
+            && records[i].email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == appleKey {
+            records[i].subscribedApps = SubscribedApp.normalized(records[i].subscribedApps + [app])
+            if !subscriberEmail.isEmpty {
+                records[i].subscribedAppEmails[app.rawValue] = subscriberEmail
+            }
+            records[i].updatedAt = now
+        }
     }
 
     func deleteFamilyGroup(id: UUID) {
@@ -650,6 +752,51 @@ final class VaultStore: ObservableObject {
         showToast("已更新子账号备注")
     }
 
+    func setFamilySubscriber(groupID: UUID, email: String) {
+        guard let idx = familyGroups.firstIndex(where: { $0.id == groupID }) else { return }
+        let cleanEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
+        familyGroups[idx].subscriberEmail = cleanEmail
+        if familyGroups[idx].subscriptionSource == .appleID,
+           let app = familyGroups[idx].resolvedSubscribedApp,
+           !cleanEmail.isEmpty {
+            familyGroups[idx].appleID.subscribedAppEmails[app.rawValue] = cleanEmail
+            mergeGroupAppIntoVaultAppleID(
+                appleEmail: familyGroups[idx].appleID.email,
+                app: app,
+                subscriberEmail: cleanEmail,
+                now: Date()
+            )
+        }
+        familyGroups[idx].updatedAt = Date()
+        persist()
+        showToast("已设为订阅会员号")
+    }
+
+    func setFamilySubscribedApp(groupID: UUID, app: SubscribedApp?) {
+        guard let idx = familyGroups.firstIndex(where: { $0.id == groupID }) else { return }
+        familyGroups[idx].subscribedApp = app
+        if familyGroups[idx].subscriptionSource == .appleID, let app {
+            familyGroups[idx].appleID.subscribedApps = SubscribedApp.normalized(familyGroups[idx].appleID.subscribedApps + [app])
+            let subEmail = familyGroups[idx].resolvedSubscriberEmail
+            if !subEmail.isEmpty {
+                familyGroups[idx].appleID.subscribedAppEmails[app.rawValue] = subEmail
+            }
+            mergeGroupAppIntoVaultAppleID(
+                appleEmail: familyGroups[idx].appleID.email,
+                app: app,
+                subscriberEmail: subEmail,
+                now: Date()
+            )
+        }
+        familyGroups[idx].updatedAt = Date()
+        persist()
+        if let app {
+            showToast("本家庭组订阅 App 已设为 \(app.rawValue)")
+        } else {
+            showToast("已清除本家庭组订阅 App")
+        }
+    }
+
     func assignAccountAsFamilyAppleID(_ record: AccountRecord, toGroupID groupID: UUID) {
         guard let idx = familyGroups.firstIndex(where: { $0.id == groupID }) else { return }
         familyGroups[idx].appleID = FamilyAppleID(
@@ -659,7 +806,11 @@ final class VaultStore: ObservableObject {
             birthday: record.birthday,
             region: record.region,
             cooldownEndAt: record.cooldownEndAt ?? familyGroups[idx].appleID.cooldownEndAt,
-            notes: record.notes
+            notes: record.notes,
+            subscribedApps: record.subscribedApps,
+            balanceAmount: record.balanceAmount,
+            balanceCurrency: record.balanceCurrency,
+            subscribedAppEmails: record.subscribedAppEmails
         )
         familyGroups[idx].updatedAt = Date()
         persist()
@@ -683,7 +834,7 @@ final class VaultStore: ObservableObject {
     }
 
     func assignAccountAsFamilyMember(_ record: AccountRecord, toGroupID groupID: UUID, expiry: String = "", note: String = "") {
-        guard let idx = familyGroups.firstIndex(where: { $0.id == groupID }) else { return }
+        guard familyGroups.contains(where: { $0.id == groupID }) else { return }
         let cleanNote = note.trimmingCharacters(in: .whitespacesAndNewlines)
         let member = FamilyMember(
             email: record.email,
@@ -766,6 +917,24 @@ final class VaultStore: ObservableObject {
         showToast("已清除 72h 倒计时")
     }
 
+    func adjustAccountCooldown72h(accountID: UUID, byHours hours: Int) {
+        guard let idx = records.firstIndex(where: { $0.id == accountID }),
+              records[idx].type == .appleID else { return }
+        let now = Date()
+        let maxDate = now.addingTimeInterval(Cooldown72hHelper.durationSeconds)
+        let target = Cooldown72hHelper.adjusted(endAt: records[idx].cooldownEndAt, byHours: hours, now: now)
+        records[idx].cooldownEndAt = target
+        records[idx].updatedAt = now
+        persist()
+        let info = Cooldown72hHelper.evaluate(endAt: target, now: now)
+        if hours > 0 && target >= maxDate.addingTimeInterval(-1) {
+            showToast("已到 72h 上限（\(info.unlockTimeText) 开放）")
+        } else {
+            let sign = hours > 0 ? "+" : ""
+            showToast("倒计时已调整 \(sign)\(hours)h · \(info.unlockTimeText) 开放")
+        }
+    }
+
     func startOrResetFamilyCooldown72h(groupID: UUID) {
         guard let idx = familyGroups.firstIndex(where: { $0.id == groupID }) else { return }
         let wasActive = familyGroups[idx].appleID.cooldownEndAt != nil
@@ -785,6 +954,116 @@ final class VaultStore: ObservableObject {
         showToast("已清除 72h 倒计时")
     }
 
+    func adjustFamilyCooldown72h(groupID: UUID, byHours hours: Int) {
+        guard let idx = familyGroups.firstIndex(where: { $0.id == groupID }) else { return }
+        let now = Date()
+        let maxDate = now.addingTimeInterval(Cooldown72hHelper.durationSeconds)
+        let target = Cooldown72hHelper.adjusted(endAt: familyGroups[idx].appleID.cooldownEndAt, byHours: hours, now: now)
+        familyGroups[idx].appleID.cooldownEndAt = target
+        familyGroups[idx].updatedAt = now
+        persist()
+        let info = Cooldown72hHelper.evaluate(endAt: target, now: now)
+        if hours > 0 && target >= maxDate.addingTimeInterval(-1) {
+            showToast("已到 72h 上限（\(info.unlockTimeText) 开放）")
+        } else {
+            let sign = hours > 0 ? "+" : ""
+            showToast("倒计时已调整 \(sign)\(hours)h · \(info.unlockTimeText) 开放")
+        }
+    }
+
+    // MARK: - Apple ID Subscribed App ↔ Email Linking
+
+    func linkAccountSubscribedApp(accountID: UUID, app: SubscribedApp, toEmail rawEmail: String?) {
+        guard let idx = records.firstIndex(where: { $0.id == accountID }),
+              records[idx].type == .appleID else { return }
+        let appleEmailKey = FamilyHierarchyIndex.normalizedEmailKey(records[idx].email)
+        let cleanEmail = rawEmail?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let now = Date()
+
+        if cleanEmail.isEmpty {
+            records[idx].subscribedAppEmails.removeValue(forKey: app.rawValue)
+            records[idx].updatedAt = now
+            syncAppLinkToPeerAppleIDs(appleEmailKey: appleEmailKey, app: app, linkedEmail: nil, now: now)
+            persist()
+            showToast("已解除 \(app.rawValue) 的邮箱关联")
+        } else {
+            if !records[idx].subscribedApps.contains(app) {
+                records[idx].subscribedApps = SubscribedApp.normalized(records[idx].subscribedApps + [app])
+            }
+            records[idx].subscribedAppEmails[app.rawValue] = cleanEmail
+            records[idx].updatedAt = now
+            syncAppLinkToPeerAppleIDs(appleEmailKey: appleEmailKey, app: app, linkedEmail: cleanEmail, now: now)
+            markEmailSubscriptionMethodIfUnset(cleanEmail, now: now)
+            persist()
+            showToast("已将 \(app.rawValue) 关联至 \(cleanEmail)")
+        }
+    }
+
+    func linkFamilySubscribedApp(groupID: UUID, app: SubscribedApp, toEmail rawEmail: String?) {
+        guard let idx = familyGroups.firstIndex(where: { $0.id == groupID }) else { return }
+        let appleEmailKey = FamilyHierarchyIndex.normalizedEmailKey(familyGroups[idx].appleID.email)
+        let cleanEmail = rawEmail?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let now = Date()
+
+        if cleanEmail.isEmpty {
+            familyGroups[idx].appleID.subscribedAppEmails.removeValue(forKey: app.rawValue)
+            familyGroups[idx].updatedAt = now
+            syncAppLinkToPeerAppleIDs(appleEmailKey: appleEmailKey, app: app, linkedEmail: nil, now: now)
+            persist()
+            showToast("已解除 \(app.rawValue) 的邮箱关联")
+        } else {
+            if !familyGroups[idx].appleID.subscribedApps.contains(app) {
+                familyGroups[idx].appleID.subscribedApps = SubscribedApp.normalized(familyGroups[idx].appleID.subscribedApps + [app])
+            }
+            familyGroups[idx].appleID.subscribedAppEmails[app.rawValue] = cleanEmail
+            familyGroups[idx].updatedAt = now
+            syncAppLinkToPeerAppleIDs(appleEmailKey: appleEmailKey, app: app, linkedEmail: cleanEmail, now: now)
+            markEmailSubscriptionMethodIfUnset(cleanEmail, now: now)
+            persist()
+            showToast("已将 \(app.rawValue) 关联至 \(cleanEmail)")
+        }
+    }
+
+    /// 若同邮箱的 Apple ID 同时存在于账号库与家庭组，同步关联映射
+    private func syncAppLinkToPeerAppleIDs(appleEmailKey: String, app: SubscribedApp, linkedEmail: String?, now: Date) {
+        guard !appleEmailKey.isEmpty else { return }
+        for i in records.indices where records[i].type == .appleID
+            && FamilyHierarchyIndex.normalizedEmailKey(records[i].email) == appleEmailKey {
+            if let linkedEmail {
+                if !records[i].subscribedApps.contains(app) {
+                    records[i].subscribedApps = SubscribedApp.normalized(records[i].subscribedApps + [app])
+                }
+                records[i].subscribedAppEmails[app.rawValue] = linkedEmail
+            } else {
+                records[i].subscribedAppEmails.removeValue(forKey: app.rawValue)
+            }
+            records[i].updatedAt = now
+        }
+        for i in familyGroups.indices
+            where FamilyHierarchyIndex.normalizedEmailKey(familyGroups[i].appleID.email) == appleEmailKey {
+            if let linkedEmail {
+                if !familyGroups[i].appleID.subscribedApps.contains(app) {
+                    familyGroups[i].appleID.subscribedApps = SubscribedApp.normalized(familyGroups[i].appleID.subscribedApps + [app])
+                }
+                familyGroups[i].appleID.subscribedAppEmails[app.rawValue] = linkedEmail
+            } else {
+                familyGroups[i].appleID.subscribedAppEmails.removeValue(forKey: app.rawValue)
+            }
+            familyGroups[i].updatedAt = now
+        }
+    }
+
+    private func markEmailSubscriptionMethodIfUnset(_ email: String, now: Date) {
+        let key = FamilyHierarchyIndex.normalizedEmailKey(email)
+        guard !key.isEmpty else { return }
+        for i in records.indices where records[i].type == .email
+            && FamilyHierarchyIndex.normalizedEmailKey(records[i].email) == key
+            && records[i].subscriptionMethod == .unset {
+            records[i].subscriptionMethod = .appleID
+            records[i].updatedAt = now
+        }
+    }
+
     func importFamilyGroups(_ incoming: [FamilyGroup]) -> Int {
         var added = 0
         for var g in incoming {
@@ -797,6 +1076,19 @@ final class VaultStore: ObservableObject {
                 g.id = familyGroups[existingIdx].id
                 if g.appleID.cooldownEndAt == nil {
                     g.appleID.cooldownEndAt = familyGroups[existingIdx].appleID.cooldownEndAt
+                }
+                if g.appleID.subscribedApps.isEmpty {
+                    g.appleID.subscribedApps = familyGroups[existingIdx].appleID.subscribedApps
+                }
+                if g.appleID.balanceAmount.isEmpty {
+                    g.appleID.balanceAmount = familyGroups[existingIdx].appleID.balanceAmount
+                    g.appleID.balanceCurrency = familyGroups[existingIdx].appleID.balanceCurrency
+                }
+                if g.appleID.subscribedAppEmails.isEmpty {
+                    g.appleID.subscribedAppEmails = SubscribedApp.sanitizeEmailMap(
+                        familyGroups[existingIdx].appleID.subscribedAppEmails,
+                        allowedApps: g.appleID.subscribedApps
+                    )
                 }
                 if g.notes.isEmpty {
                     g.notes = familyGroups[existingIdx].notes
@@ -1025,7 +1317,13 @@ final class VaultStore: ObservableObject {
                 region: "土耳其",
                 status: .normal,
                 notes: "示例土区 Apple ID（无 2FA）",
-                pinned: true
+                pinned: true,
+                subscribedApps: [.gemini, .googleOne, .googleDrive],
+                balanceAmount: "125.50",
+                subscribedAppEmails: [
+                    SubscribedApp.gemini.rawValue: "demo.master@example.com",
+                    SubscribedApp.googleOne.rawValue: "demo.mail.one@example.com"
+                ]
             ),
             AccountRecord(
                 type: .email,
@@ -1035,7 +1333,9 @@ final class VaultStore: ObservableObject {
                 totpSecret: "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP",
                 status: .normal,
                 notes: "示例邮箱（带辅助邮箱与 2FA）",
-                pinned: true
+                pinned: true,
+                saleStatus: .sold,
+                subscriptionMethod: .card
             )
         ]
 
@@ -1043,6 +1343,9 @@ final class VaultStore: ObservableObject {
             name: "5x长期续费1221（演示）",
             planType: .fiveX,
             renewalDate: "1221",
+            subscriptionSource: .appleID,
+            subscriberEmail: "demo.master@example.com",
+            subscribedApp: .gemini,
             maxMembers: 5,
             appleID: FamilyAppleID(
                 email: "demo.tr.apple@example.com",
@@ -1054,7 +1357,13 @@ final class VaultStore: ObservableObject {
                 ],
                 birthday: "1990/6/2",
                 region: "土耳其",
-                notes: "土区礼品卡自动续费"
+                notes: "土区礼品卡自动续费",
+                subscribedApps: [.gemini, .googleOne, .googleDrive],
+                balanceAmount: "125.50",
+                subscribedAppEmails: [
+                    SubscribedApp.gemini.rawValue: "demo.master@example.com",
+                    SubscribedApp.googleOne.rawValue: "demo.mail.one@example.com"
+                ]
             ),
             masterAccount: FamilyMasterAccount(
                 email: "demo.master@example.com",
