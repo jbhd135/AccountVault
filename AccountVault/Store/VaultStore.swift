@@ -49,6 +49,8 @@ final class VaultStore: ObservableObject {
     private var cloudSaltBase64: String?
     private var toastTask: Task<Void, Never>?
     private var autoCloudSyncTask: Task<Void, Never>?
+    private var reminderRefreshTask: Task<Void, Never>?
+    private var didRunStartupMaintenance = false
 
     // 邮箱索引缓存：数据变化时自动失效，避免列表渲染时反复线性扫描
     private var recordEmailIndexCache: [String: AccountRecord]?
@@ -431,6 +433,292 @@ final class VaultStore: ObservableObject {
         familyGroups.filter { $0.expiryStats.urgent > 0 }.count
     }
 
+    // MARK: - 临期提醒
+
+    /// 汇总家庭组续费日、母号/子号到期、邮箱会员到期的全部临期条目
+    var reminderItems: [ExpiryReminderItem] {
+        ExpiryReminderEngine.buildItems(
+            records: records,
+            groups: familyGroups,
+            appleIDLeadDays: settings.appleIDLeadDays,
+            emailLeadDays: settings.emailLeadDays
+        )
+    }
+
+    /// 已进入提醒期或已过期、需要处理的数量（用于 Tab 角标）
+    var reminderActionCount: Int {
+        reminderItems.filter(\.needsAction).count
+    }
+
+    /// 重新排程系统通知（短时间内多次修改只执行一次）
+    func scheduleReminderRefresh(immediate: Bool = false) {
+        reminderRefreshTask?.cancel()
+        reminderRefreshTask = Task { [weak self] in
+            if !immediate {
+                try? await Task.sleep(nanoseconds: 800_000_000)
+            }
+            guard !Task.isCancelled, let self else { return }
+            await ReminderNotificationScheduler.reschedule(items: self.reminderItems, settings: self.settings)
+        }
+    }
+
+    func updateReminderSettings(enabled: Bool, hour: Int, minute: Int, appleIDLeadDays: Int, emailLeadDays: Int) {
+        settings.remindersEnabled = enabled
+        settings.reminderHour = min(23, max(0, hour))
+        settings.reminderMinute = min(59, max(0, minute))
+        settings.appleIDLeadDays = min(30, max(0, appleIDLeadDays))
+        settings.emailLeadDays = min(30, max(0, emailLeadDays))
+        persist(triggerCloudSync: false)
+        scheduleReminderRefresh(immediate: true)
+    }
+
+    /// 在临期提醒页对单条续期（已过期从今天起算）
+    func renewReminderItem(_ item: ExpiryReminderItem, months: Int) {
+        switch item.kind {
+        case .appleIDRenewal, .cardRenewal:
+            if let gid = item.groupID { renewFamilyGroupSubscription(groupID: gid, months: months) }
+        case .familyMaster:
+            if let gid = item.groupID { renewFamilyMaster(groupID: gid, months: months) }
+        case .familyMember:
+            if let gid = item.groupID, let idx = item.memberIndex {
+                renewFamilyMember(groupID: gid, memberIndex: idx, months: months)
+            }
+        case .emailSubscription:
+            if let rid = item.recordID { renewEmailAccount(id: rid, months: months) }
+        }
+    }
+
+    /// 启动后执行一次：补全短日期年份、把家庭组账号同步进账号库、刷新通知
+    func performStartupMaintenance() {
+        guard !didRunStartupMaintenance else {
+            scheduleReminderRefresh(immediate: true)
+            return
+        }
+        didRunStartupMaintenance = true
+        let beforeRecords = records
+        let beforeGroups = familyGroups
+        let now = Date()
+
+        for i in familyGroups.indices {
+            familyGroups[i] = normalizedFamilyDates(familyGroups[i], now: now)
+        }
+        for i in records.indices where records[i].type == .email {
+            let n = ExpiryDateHelper.normalizedFull(records[i].subscriptionExpiry, referenceDate: now)
+            if n != records[i].subscriptionExpiry { records[i].subscriptionExpiry = n }
+        }
+        for g in familyGroups {
+            syncFamilyAccountsIntoVault(g, now: now)
+        }
+
+        if records != beforeRecords || familyGroups != beforeGroups {
+            persist()
+        }
+        scheduleReminderRefresh(immediate: true)
+    }
+
+    /// 将家庭组内的短日期补全为 YYYY/MM/DD；续费日为空时从组名中提取
+    private func normalizedFamilyDates(_ group: FamilyGroup, now: Date) -> FamilyGroup {
+        var g = group
+        var renew = g.renewalDate.trimmingCharacters(in: .whitespacesAndNewlines)
+        if renew.isEmpty {
+            renew = SmartParser.firstMatch(g.name, pattern: #"(\d{8}|\d{4})"#, group: 1) ?? ""
+        }
+        g.renewalDate = ExpiryDateHelper.normalizedFull(renew, referenceDate: now)
+        g.masterAccount.expiry = ExpiryDateHelper.normalizedFull(g.masterAccount.expiry, referenceDate: now)
+        for i in g.members.indices {
+            g.members[i].expiry = ExpiryDateHelper.normalizedFull(g.members[i].expiry, referenceDate: now)
+        }
+        return g
+    }
+
+    // MARK: - 家庭组账号 → 账号库 自动同步
+
+    private static func membershipTier(for plan: FamilyPlanType) -> EmailMembershipTier {
+        switch plan {
+        case .fiveX: return .ultra5x
+        case .twentyX: return .ultra20x
+        case .pro: return .pro
+        }
+    }
+
+    /// 新增或补全账号库记录（只填空白字段，不覆盖已有内容），返回是否新增
+    @discardableResult
+    private func upsertVaultRecord(
+        email rawEmail: String,
+        type: AccountType,
+        now: Date,
+        build: () -> AccountRecord,
+        merge: (inout AccountRecord) -> Void
+    ) -> Bool {
+        let email = rawEmail.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = email.lowercased()
+        guard !key.isEmpty else { return false }
+        if let idx = records.firstIndex(where: { $0.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == key }) {
+            guard records[idx].type == type else { return false }
+            var r = records[idx]
+            merge(&r)
+            r = r.sanitized
+            if r != records[idx] {
+                r.updatedAt = now
+                records[idx] = r
+            }
+            return false
+        }
+        var created = build()
+        created.email = email
+        created = created.sanitized
+        created.updatedAt = now
+        records.insert(created, at: 0)
+        return true
+    }
+
+    /// 把家庭组里的 Apple ID、母号、子号自动加入账号库，并同步会员到期日，返回新增数量
+    @discardableResult
+    private func syncFamilyAccountsIntoVault(_ g: FamilyGroup, now: Date = Date()) -> Int {
+        var added = 0
+        let groupTitle = g.name.isEmpty ? "\(g.planType.displayName) 家庭组" : g.name
+        let sourceNote = "来自家庭组「\(groupTitle)」"
+        let tier = Self.membershipTier(for: g.planType)
+        let subscriberMethod: EmailSubscriptionMethod = g.subscriptionSource == .card ? .card : .appleID
+
+        // Apple ID
+        let apple = g.appleID
+        if g.subscriptionSource == .appleID, !apple.email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if upsertVaultRecord(
+                email: apple.email,
+                type: .appleID,
+                now: now,
+                build: {
+                    AccountRecord(
+                        type: .appleID,
+                        email: apple.email,
+                        password: apple.password,
+                        securityQuestions: apple.securityQuestions,
+                        birthday: apple.birthday,
+                        region: apple.region,
+                        cooldownEndAt: apple.cooldownEndAt,
+                        notes: apple.notes.isEmpty ? sourceNote : apple.notes,
+                        subscribedApps: apple.subscribedApps,
+                        balanceAmount: apple.balanceAmount,
+                        balanceCurrency: apple.balanceCurrency,
+                        subscribedAppEmails: apple.subscribedAppEmails
+                    )
+                },
+                merge: { r in
+                    if r.password.isEmpty { r.password = apple.password }
+                    if r.region.isEmpty { r.region = apple.region }
+                    if r.birthday.isEmpty { r.birthday = apple.birthday }
+                    if r.securityQuestions.isEmpty { r.securityQuestions = apple.securityQuestions }
+                    if r.balanceAmount.isEmpty {
+                        r.balanceAmount = apple.balanceAmount
+                        r.balanceCurrency = apple.balanceCurrency
+                    }
+                    r.subscribedApps = SubscribedApp.normalized(r.subscribedApps + apple.subscribedApps)
+                    for (k, v) in apple.subscribedAppEmails where r.subscribedAppEmails[k] == nil {
+                        r.subscribedAppEmails[k] = v
+                    }
+                }
+            ) { added += 1 }
+        }
+
+        // 母号
+        let master = g.masterAccount
+        if !master.email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let method: EmailSubscriptionMethod = g.isMasterSubscriber ? subscriberMethod : .shared
+            let masterExpiry = master.expiry.trimmingCharacters(in: .whitespacesAndNewlines)
+            if upsertVaultRecord(
+                email: master.email,
+                type: .email,
+                now: now,
+                build: {
+                    AccountRecord(
+                        type: .email,
+                        email: master.email,
+                        password: master.password,
+                        recoveryEmail: master.recoveryEmail,
+                        totpSecret: master.totpSecret,
+                        notes: master.notes.isEmpty ? "\(sourceNote) · 母号" : master.notes,
+                        subscriptionMethod: method,
+                        membershipTier: tier,
+                        subscriptionExpiry: masterExpiry
+                    )
+                },
+                merge: { r in
+                    if r.password.isEmpty { r.password = master.password }
+                    if r.totpSecret.isEmpty { r.totpSecret = master.totpSecret }
+                    if r.recoveryEmail.isEmpty { r.recoveryEmail = master.recoveryEmail }
+                    if r.membershipTier == .none { r.membershipTier = tier }
+                    if r.subscriptionMethod == .unset { r.subscriptionMethod = method }
+                    if !masterExpiry.isEmpty { r.subscriptionExpiry = masterExpiry }
+                }
+            ) { added += 1 }
+        }
+
+        // 子号
+        for entry in g.filledMemberEntries {
+            let m = entry.member
+            let method: EmailSubscriptionMethod = g.isMemberSubscriber(at: entry.index) ? subscriberMethod : .shared
+            let memberExpiry = m.expiry.trimmingCharacters(in: .whitespacesAndNewlines)
+            if upsertVaultRecord(
+                email: m.email,
+                type: .email,
+                now: now,
+                build: {
+                    AccountRecord(
+                        type: .email,
+                        email: m.email,
+                        password: m.password,
+                        notes: m.note.isEmpty ? "\(sourceNote) · 子号" : m.note,
+                        subscriptionMethod: method,
+                        membershipTier: tier,
+                        subscriptionExpiry: memberExpiry
+                    )
+                },
+                merge: { r in
+                    if r.password.isEmpty { r.password = m.password }
+                    if r.membershipTier == .none { r.membershipTier = tier }
+                    if r.subscriptionMethod == .unset { r.subscriptionMethod = method }
+                    if !memberExpiry.isEmpty { r.subscriptionExpiry = memberExpiry }
+                }
+            ) { added += 1 }
+        }
+        return added
+    }
+
+    /// 邮箱到期日在账号库修改后，同步到家庭组里的同邮箱母号/子号
+    private func propagateEmailExpiryToFamilies(email rawEmail: String, expiry: String, now: Date) {
+        let key = rawEmail.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cleanExpiry = expiry.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty, !cleanExpiry.isEmpty else { return }
+        for gi in familyGroups.indices {
+            var changed = false
+            if familyGroups[gi].masterAccount.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == key,
+               familyGroups[gi].masterAccount.expiry != cleanExpiry {
+                familyGroups[gi].masterAccount.expiry = cleanExpiry
+                changed = true
+            }
+            for mi in familyGroups[gi].members.indices
+            where familyGroups[gi].members[mi].email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == key
+                && familyGroups[gi].members[mi].expiry != cleanExpiry {
+                familyGroups[gi].members[mi].expiry = cleanExpiry
+                changed = true
+            }
+            if changed { familyGroups[gi].updatedAt = now }
+        }
+    }
+
+    /// 家庭组里续期后，同步到账号库同邮箱记录
+    private func setVaultEmailExpiry(email rawEmail: String, expiry: String, now: Date) {
+        let key = rawEmail.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !key.isEmpty else { return }
+        for i in records.indices where records[i].type == .email
+            && records[i].email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == key
+            && records[i].subscriptionExpiry != expiry {
+            records[i].subscriptionExpiry = expiry
+            records[i].updatedAt = now
+        }
+    }
+
     /// 跨组解析指定邮箱在家庭组中的父子角色与槽位索引（纯逻辑，供单测使用）
     nonisolated static func resolveFamilyUsages(forEmail email: String, in groups: [FamilyGroup]) -> [FamilyUsageMatch] {
         FamilyHierarchyIndex.resolve(forEmail: email, in: groups)
@@ -535,6 +823,7 @@ final class VaultStore: ObservableObject {
         if triggerCloudSync {
             scheduleAutoCloudSync()
         }
+        scheduleReminderRefresh()
     }
 
     // MARK: - Toast & Clipboard
@@ -580,6 +869,10 @@ final class VaultStore: ObservableObject {
     func saveAccount(_ record: AccountRecord) {
         var clean = record.sanitized
         clean.updatedAt = Date()
+        if clean.type == .email {
+            clean.subscriptionExpiry = ExpiryDateHelper.normalizedFull(clean.subscriptionExpiry)
+            propagateEmailExpiryToFamilies(email: clean.email, expiry: clean.subscriptionExpiry, now: clean.updatedAt)
+        }
         deletedRecordIDs.removeValue(forKey: clean.id.uuidString)
         if let idx = records.firstIndex(where: { $0.id == clean.id }) {
             records[idx] = clean
@@ -617,11 +910,13 @@ final class VaultStore: ObservableObject {
 
     func renewEmailAccount(id: UUID, months: Int = 1) {
         guard let idx = records.firstIndex(where: { $0.id == id }), records[idx].type == .email else { return }
-        let next = ExpiryDateHelper.renew(records[idx].subscriptionExpiry, addingMonths: months)
+        let now = Date()
+        let next = ExpiryDateHelper.renewFromToday(records[idx].subscriptionExpiry, addingMonths: months, referenceDate: now)
         records[idx].subscriptionExpiry = next
-        records[idx].updatedAt = Date()
+        records[idx].updatedAt = now
+        propagateEmailExpiryToFamilies(email: records[idx].email, expiry: next, now: now)
         persist()
-        showToast("已续期 +\(months) 月（到期 \(ExpiryDateHelper.parse(next).formatted)）")
+        showToast("已续期 +\(months) 月，到期 \(next)")
     }
 
     func importAccounts(_ incoming: [AccountRecord], strategy: DuplicateImportStrategy) -> (added: Int, updated: Int, skipped: Int) {
@@ -632,6 +927,9 @@ final class VaultStore: ObservableObject {
         for item in incoming {
             var clean = item.sanitized
             clean.updatedAt = Date()
+            if clean.type == .email {
+                clean.subscriptionExpiry = ExpiryDateHelper.normalizedFull(clean.subscriptionExpiry)
+            }
             guard !clean.email.isEmpty || !clean.password.isEmpty else {
                 skipped += 1
                 continue
@@ -686,7 +984,7 @@ final class VaultStore: ObservableObject {
     // MARK: - Family Groups CRUD & Quick Assembly
 
     func saveFamilyGroup(_ group: FamilyGroup) {
-        var clean = group
+        var clean = normalizedFamilyDates(group, now: Date())
         clean.updatedAt = Date()
         clean.masterAccount.totpSecret = TOTPGenerator.normalizeBase32(clean.masterAccount.totpSecret)
         if clean.subscriptionSource == .appleID, let app = clean.resolvedSubscribedApp {
@@ -698,12 +996,15 @@ final class VaultStore: ObservableObject {
             mergeGroupAppIntoVaultAppleID(appleEmail: clean.appleID.email, app: app, subscriberEmail: subEmail, now: clean.updatedAt)
         }
         deletedFamilyGroupIDs.removeValue(forKey: clean.id.uuidString)
+        let addedToVault: Int
         if let idx = familyGroups.firstIndex(where: { $0.id == clean.id }) {
             familyGroups[idx] = clean
-            showToast("已更新家庭组")
+            addedToVault = syncFamilyAccountsIntoVault(clean, now: clean.updatedAt)
+            showToast(addedToVault > 0 ? "已更新家庭组，并加入账号库 \(addedToVault) 个" : "已更新家庭组")
         } else {
             familyGroups.insert(clean, at: 0)
-            showToast("已创建家庭组")
+            addedToVault = syncFamilyAccountsIntoVault(clean, now: clean.updatedAt)
+            showToast(addedToVault > 0 ? "已创建家庭组，并加入账号库 \(addedToVault) 个" : "已创建家庭组")
         }
         persist()
     }
@@ -871,7 +1172,9 @@ final class VaultStore: ObservableObject {
         if familyGroups[idx].members.count > familyGroups[idx].maxMembers {
             familyGroups[idx].maxMembers = familyGroups[idx].members.count
         }
+        familyGroups[idx] = normalizedFamilyDates(familyGroups[idx], now: Date())
         familyGroups[idx].updatedAt = Date()
+        syncFamilyAccountsIntoVault(familyGroups[idx], now: familyGroups[idx].updatedAt)
         persist()
         showToast("已加入 \(addedCount) 个子账号到「\(familyGroups[idx].name)」")
     }
@@ -889,20 +1192,35 @@ final class VaultStore: ObservableObject {
     func renewFamilyMember(groupID: UUID, memberIndex: Int, months: Int = 1) {
         guard let gIdx = familyGroups.firstIndex(where: { $0.id == groupID }),
               familyGroups[gIdx].members.indices.contains(memberIndex) else { return }
-        let next = ExpiryDateHelper.renew(familyGroups[gIdx].members[memberIndex].expiry, addingMonths: months)
+        let now = Date()
+        let next = ExpiryDateHelper.renewFromToday(familyGroups[gIdx].members[memberIndex].expiry, addingMonths: months, referenceDate: now)
         familyGroups[gIdx].members[memberIndex].expiry = next
-        familyGroups[gIdx].updatedAt = Date()
+        familyGroups[gIdx].updatedAt = now
+        setVaultEmailExpiry(email: familyGroups[gIdx].members[memberIndex].email, expiry: next, now: now)
         persist()
         showToast("子账号 #\(memberIndex + 1) 已续期至 \(next)")
     }
 
     func renewFamilyMaster(groupID: UUID, months: Int = 1) {
         guard let gIdx = familyGroups.firstIndex(where: { $0.id == groupID }) else { return }
-        let next = ExpiryDateHelper.renew(familyGroups[gIdx].masterAccount.expiry, addingMonths: months)
+        let now = Date()
+        let next = ExpiryDateHelper.renewFromToday(familyGroups[gIdx].masterAccount.expiry, addingMonths: months, referenceDate: now)
         familyGroups[gIdx].masterAccount.expiry = next
-        familyGroups[gIdx].updatedAt = Date()
+        familyGroups[gIdx].updatedAt = now
+        setVaultEmailExpiry(email: familyGroups[gIdx].masterAccount.email, expiry: next, now: now)
         persist()
-        showToast("会员主账号已续期至 \(next)")
+        showToast("母号已续期至 \(next)")
+    }
+
+    /// 家庭组订阅续费日顺延（Apple ID / 卡自动续费后确认）
+    func renewFamilyGroupSubscription(groupID: UUID, months: Int = 1) {
+        guard let gIdx = familyGroups.firstIndex(where: { $0.id == groupID }) else { return }
+        let now = Date()
+        let next = ExpiryDateHelper.renewFromToday(familyGroups[gIdx].renewalDate, addingMonths: months, referenceDate: now)
+        familyGroups[gIdx].renewalDate = next
+        familyGroups[gIdx].updatedAt = now
+        persist()
+        showToast("下次订阅续费日：\(next)")
     }
 
     // MARK: - Apple ID 72h Purchase Cooldown Timer
@@ -1076,8 +1394,10 @@ final class VaultStore: ObservableObject {
 
     func importFamilyGroups(_ incoming: [FamilyGroup]) -> Int {
         var added = 0
+        let now = Date()
         for var g in incoming {
-            g.updatedAt = Date()
+            g = normalizedFamilyDates(g, now: now)
+            g.updatedAt = now
             if let existingIdx = familyGroups.firstIndex(where: {
                 !$0.appleID.email.isEmpty
                 && $0.appleID.email.lowercased() == g.appleID.email.lowercased()
@@ -1109,6 +1429,7 @@ final class VaultStore: ObservableObject {
                 deletedFamilyGroupIDs.removeValue(forKey: g.id.uuidString)
                 familyGroups.insert(g, at: 0)
             }
+            syncFamilyAccountsIntoVault(g, now: now)
             added += 1
         }
         persist()

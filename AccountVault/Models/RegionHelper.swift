@@ -153,12 +153,19 @@ enum ExpiryDateHelper {
 
         var year = y ?? currentYear
         if y == nil {
-            if let cand = calendar.date(from: DateComponents(year: year, month: month, day: day)) {
+            // 无年份的简写（如 1207）取离今天最近的那一年，避免过期很久的日期被误判成明年
+            var bestYear = currentYear
+            var bestDistance = Int.max
+            for candYear in [currentYear - 1, currentYear, currentYear + 1] {
+                guard let cand = calendar.date(from: DateComponents(year: candYear, month: month, day: day)) else { continue }
                 let diff = calendar.dateComponents([.day], from: today, to: cand).day ?? 0
-                if diff < -60 {
-                    year += 1
+                let distance = abs(diff)
+                if distance < bestDistance || (distance == bestDistance && diff > 0) {
+                    bestDistance = distance
+                    bestYear = candYear
                 }
             }
+            year = bestYear
         }
 
         guard let target = calendar.date(from: DateComponents(year: year, month: month, day: day)) else {
@@ -203,6 +210,28 @@ enum ExpiryDateHelper {
         } else {
             return String(format: "%04d%02d%02d", y, m, d)
         }
+    }
+
+    /// 续期：未过期从原到期日顺延；已过期则从今天起算。输出完整 `YYYY/MM/DD`
+    static func renewFromToday(_ raw: String, addingMonths months: Int, referenceDate: Date = Date()) -> String {
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: referenceDate)
+        let info = parse(raw, referenceDate: referenceDate)
+        var base = today
+        if let d = info.date, d > today {
+            base = d
+        }
+        let next = calendar.date(byAdding: .month, value: months, to: base) ?? base
+        return formatPickerDate(next)
+    }
+
+    /// 能识别的日期统一补全为 `YYYY/MM/DD`，识别不了的原样返回
+    static func normalizedFull(_ raw: String, referenceDate: Date = Date()) -> String {
+        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return "" }
+        let info = parse(clean, referenceDate: referenceDate)
+        guard info.valid, let d = info.date else { return clean }
+        return formatPickerDate(d)
     }
 
     /// 将日历选择器的日期格式化为 `YYYY/MM/DD`

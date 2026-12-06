@@ -630,7 +630,7 @@ struct SubscriptionExpiryEditor: View {
 
     private func quickExtendButton(_ title: String, months: Int) -> some View {
         Button(title) {
-            expiry = ExpiryDateHelper.renew(cleanExpiry, addingMonths: months)
+            expiry = ExpiryDateHelper.renewFromToday(cleanExpiry, addingMonths: months)
         }
         .font(.caption2.weight(.semibold))
         .padding(.horizontal, 8)

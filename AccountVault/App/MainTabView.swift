@@ -3,7 +3,7 @@ import SwiftUI
 enum MainTab: Int, Hashable {
     case vault = 0
     case family = 1
-    case totp = 2
+    case reminder = 2
     case smartImport = 3
     case sync = 4
 }
@@ -54,11 +54,22 @@ struct MainTabView: View {
                 .badge(store.urgentFamilyGroupCount)
                 .tag(MainTab.family)
 
-                TOTPListView()
+                ReminderCenterView(
+                    onOpenFamilyGroup: { groupID, email in
+                        focusedFamilyGroupID = groupID
+                        focusedFamilyEmail = email
+                        selectedTab = .family
+                    },
+                    onOpenVaultEmail: { email in
+                        focusedVaultEmail = email
+                        selectedTab = .vault
+                    }
+                )
                 .tabItem {
-                    Label("2FA 码", systemImage: "checkmark.shield.fill")
+                    Label("临期提醒", systemImage: "bell.badge.fill")
                 }
-                .tag(MainTab.totp)
+                .badge(store.reminderActionCount)
+                .tag(MainTab.reminder)
 
                 SmartImportView(
                     importMode: $preferredImportMode,
@@ -81,6 +92,14 @@ struct MainTabView: View {
                 ToastBannerView(message: toast)
                     .padding(.bottom, 64)
                     .allowsHitTesting(false)
+            }
+        }
+        .task {
+            store.performStartupMaintenance()
+            if await ReminderNotificationScheduler.authorizationStatus() == .notDetermined {
+                if await ReminderNotificationScheduler.requestAuthorization() {
+                    store.scheduleReminderRefresh(immediate: true)
+                }
             }
         }
     }

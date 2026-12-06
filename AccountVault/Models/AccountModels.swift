@@ -801,6 +801,15 @@ struct VaultSettings: Codable, Equatable {
     var supabaseAnonKey: String = ""
     var cloudSyncAutoEnabled: Bool = true
     var lastCloudSyncDescription: String = "尚未登录云端账号"
+    /// 临期提醒：是否开启系统通知
+    var remindersEnabled: Bool = true
+    /// 临期提醒：每天推送时间（小时 / 分钟）
+    var reminderHour: Int = 9
+    var reminderMinute: Int = 0
+    /// 临期提醒：Apple ID 自动续费提前天数（需提前充值）
+    var appleIDLeadDays: Int = 3
+    /// 临期提醒：邮箱会员到期提前天数
+    var emailLeadDays: Int = 1
 
     init(
         cloudDriveName: String = "iCloud Drive",
@@ -844,6 +853,11 @@ struct VaultSettings: Codable, Equatable {
         self.supabaseAnonKey = try c.decodeIfPresent(String.self, forKey: .supabaseAnonKey) ?? ""
         self.cloudSyncAutoEnabled = try c.decodeIfPresent(Bool.self, forKey: .cloudSyncAutoEnabled) ?? true
         self.lastCloudSyncDescription = try c.decodeIfPresent(String.self, forKey: .lastCloudSyncDescription) ?? "尚未登录云端账号"
+        self.remindersEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .remindersEnabled)) ?? true
+        self.reminderHour = min(23, max(0, (try? c.decodeIfPresent(Int.self, forKey: .reminderHour)) ?? 9))
+        self.reminderMinute = min(59, max(0, (try? c.decodeIfPresent(Int.self, forKey: .reminderMinute)) ?? 0))
+        self.appleIDLeadDays = max(0, (try? c.decodeIfPresent(Int.self, forKey: .appleIDLeadDays)) ?? 3)
+        self.emailLeadDays = max(0, (try? c.decodeIfPresent(Int.self, forKey: .emailLeadDays)) ?? 1)
     }
 }
 

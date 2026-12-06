@@ -49,6 +49,7 @@ struct AccountVaultApp: App {
                 case .active:
                     showPrivacyBlur = false
                     if !store.requiresAuthGate {
+                        store.scheduleReminderRefresh(immediate: true)
                         if store.isLocked {
                             store.authenticateWithBiometrics()
                         }

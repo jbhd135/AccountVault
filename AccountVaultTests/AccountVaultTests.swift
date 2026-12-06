@@ -796,4 +796,56 @@ final class AccountVaultTests: XCTestCase {
         XCTAssertEqual(got?.membershipTier, .ultra5x)
         XCTAssertEqual(got?.subscriptionExpiry, "2026/12/31")
     }
+
+    func testExpiryYearInferenceAndRenewFromToday() {
+        let ref = Calendar.current.date(from: DateComponents(year: 2026, month: 12, day: 7))!
+        // 过期 100 多天的短日期不再被误判为明年
+        let old = ExpiryDateHelper.parse("0820", referenceDate: ref)
+        XCTAssertEqual(old.status, .expired)
+        XCTAssertEqual(ExpiryDateHelper.normalizedFull("0820", referenceDate: ref), "2026/08/20")
+        // 跨年的近期日期取明年
+        XCTAssertEqual(ExpiryDateHelper.normalizedFull("0105", referenceDate: ref), "2027/01/05")
+        XCTAssertEqual(ExpiryDateHelper.normalizedFull("abc", referenceDate: ref), "abc")
+
+        // 已过期：从今天起算；未过期：从原到期日顺延
+        XCTAssertEqual(ExpiryDateHelper.renewFromToday("2026/08/20", addingMonths: 1, referenceDate: ref), "2027/01/07")
+        XCTAssertEqual(ExpiryDateHelper.renewFromToday("2026/12/20", addingMonths: 1, referenceDate: ref), "2027/01/20")
+        XCTAssertEqual(ExpiryDateHelper.renewFromToday("", addingMonths: 1, referenceDate: ref), "2027/01/07")
+    }
+
+    func testExpiryReminderEngineLeadDaysAndDedupe() {
+        let ref = Calendar.current.date(from: DateComponents(year: 2026, month: 12, day: 7))!
+        let group = FamilyGroup(
+            name: "5x测试",
+            planType: .fiveX,
+            renewalDate: "2026/12/10",
+            subscriptionSource: .appleID,
+            appleID: FamilyAppleID(email: "apple@icloud.com"),
+            masterAccount: FamilyMasterAccount(email: "master@gmail.com", expiry: "2026/12/08"),
+            members: [FamilyMember(email: "sub@gmail.com", expiry: "2026/12/05")]
+        )
+        let dupRecord = AccountRecord(type: .email, email: "SUB@gmail.com", password: "", subscriptionExpiry: "2027/03/01")
+        let soloRecord = AccountRecord(type: .email, email: "solo@gmail.com", password: "", subscriptionExpiry: "2026/12/09")
+
+        let items = ExpiryReminderEngine.buildItems(
+            records: [dupRecord, soloRecord],
+            groups: [group],
+            appleIDLeadDays: 3,
+            emailLeadDays: 1,
+            now: ref
+        )
+        XCTAssertEqual(items.count, 4) // 家庭组里已有的 sub 邮箱不重复
+        let renew = items.first { $0.kind == .appleIDRenewal }
+        XCTAssertEqual(renew?.daysLeft, 3)
+        XCTAssertEqual(renew?.needsAction, true) // Apple ID 提前 3 天
+        let solo = items.first { $0.email == "solo@gmail.com" }
+        XCTAssertEqual(solo?.daysLeft, 2)
+        XCTAssertEqual(solo?.needsAction, false) // 邮箱提前 1 天
+        XCTAssertEqual(items.first { $0.kind == .familyMember }?.bucket, .overdue)
+        XCTAssertEqual(items.first { $0.kind == .familyMaster }?.bucket, .due)
+
+        let digests = ExpiryReminderEngine.dailyDigests(items: items, now: ref)
+        XCTAssertTrue(digests.allSatisfy { $0.day >= Calendar.current.startOfDay(for: ref) })
+        XCTAssertFalse(digests.isEmpty)
+    }
 }
