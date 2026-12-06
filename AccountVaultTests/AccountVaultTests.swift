@@ -744,4 +744,56 @@ final class AccountVaultTests: XCTestCase {
         let idIndex = FamilyHierarchyIndex.buildEmailAppSubscriptions(records: [], groups: [singleGroup])
         XCTAssertEqual(idIndex["master@gmail.com"]?.map(\.app), [.googleDrive])
     }
+
+    func testEmailMembershipTierSharedMethodAndExpiry() throws {
+        XCTAssertEqual(EmailMembershipTier.fromString("pro"), .pro)
+        XCTAssertEqual(EmailMembershipTier.fromString("ultra 5x"), .ultra5x)
+        XCTAssertEqual(EmailMembershipTier.fromString("20x"), .ultra20x)
+        XCTAssertEqual(EmailMembershipTier.fromString("unknown"), .none)
+
+        // 旧版 JSON 兼容解码
+        let legacyMailJSON = """
+        {
+          "id": "22222222-2222-2222-2222-222222222222",
+          "type": "email",
+          "email": "legacy@gmail.com",
+          "password": "pwd"
+        }
+        """
+        let decodedLegacy = try JSONDecoder().decode(AccountRecord.self, from: Data(legacyMailJSON.utf8))
+        XCTAssertEqual(decodedLegacy.membershipTier, .none)
+        XCTAssertEqual(decodedLegacy.subscriptionExpiry, "")
+        XCTAssertEqual(decodedLegacy.subscriptionMethod, .unset)
+
+        // Apple ID sanitized 自动清理邮箱专属订阅字段
+        let dirtyApple = AccountRecord(
+            type: .appleID,
+            email: "a@icloud.com",
+            password: "pwd",
+            subscriptionMethod: .shared,
+            membershipTier: .ultra20x,
+            subscriptionExpiry: "2026/12/31"
+        ).sanitized
+        XCTAssertEqual(dirtyApple.subscriptionMethod, .unset)
+        XCTAssertEqual(dirtyApple.membershipTier, .none)
+        XCTAssertEqual(dirtyApple.subscriptionExpiry, "")
+
+        // XLSX 导出与导入往返验证
+        let sharedMail = AccountRecord(
+            type: .email,
+            email: "shared.ultra@gmail.com",
+            password: "Pwd",
+            saleStatus: .sold,
+            subscriptionMethod: .shared,
+            membershipTier: .ultra5x,
+            subscriptionExpiry: "2026/12/31"
+        )
+        let data = ExcelCodec.exportXLSX(records: [sharedMail], familyGroups: [])
+        let imported = try ExcelCodec.importXLSX(data: data)
+        let got = imported.records.first { $0.email == "shared.ultra@gmail.com" }
+        XCTAssertEqual(got?.saleStatus, .sold)
+        XCTAssertEqual(got?.subscriptionMethod, .shared)
+        XCTAssertEqual(got?.membershipTier, .ultra5x)
+        XCTAssertEqual(got?.subscriptionExpiry, "2026/12/31")
+    }
 }

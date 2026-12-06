@@ -11,7 +11,7 @@ enum ExcelCodec {
         "类型", "账号邮箱", "密码", "2FA密钥", "辅助邮箱",
         "密保1(朋友)", "密保2(工作)", "密保3(父母)", "出生日期",
         "国家地区", "状态", "置顶", "标签", "备注", "72h开放时间",
-        "订阅App", "剩余金额", "币种", "销售状态", "订阅方式"
+        "订阅App", "剩余金额", "币种", "销售状态", "订阅方式", "会员类型", "订阅到期时间"
     ]
 
     static let familyHeaders: [String] = [
@@ -43,7 +43,9 @@ enum ExcelCodec {
             isApple ? clean.balanceAmount : "",
             isApple ? clean.balanceCurrency : "",
             isApple ? "" : clean.saleStatus.rawValue,
-            isApple ? "" : clean.subscriptionMethod.rawValue
+            isApple ? "" : clean.subscriptionMethod.rawValue,
+            isApple ? "" : (clean.membershipTier == .none ? "" : clean.membershipTier.rawValue),
+            isApple ? "" : clean.subscriptionExpiry
         ]
     }
 
@@ -390,6 +392,8 @@ enum ExcelCodec {
                 balanceCurrency: isApple ? col(row, "币种") : "",
                 saleStatus: EmailSaleStatus(rawValue: col(row, "销售状态")) ?? .unsold,
                 subscriptionMethod: EmailSubscriptionMethod(rawValue: col(row, "订阅方式")) ?? .unset,
+                membershipTier: isApple ? .none : EmailMembershipTier.fromString(col(row, "会员类型")),
+                subscriptionExpiry: isApple ? "" : col(row, "订阅到期时间"),
                 subscribedAppEmails: parsedAppsAndEmails.emails
             ).sanitized
         }

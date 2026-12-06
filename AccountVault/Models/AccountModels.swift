@@ -191,8 +191,31 @@ enum EmailSubscriptionMethod: String, Codable, CaseIterable, Identifiable {
     case unset = "无"
     case card = "卡订阅"
     case appleID = "ID订阅"
+    case shared = "共享订阅"
 
     var id: String { rawValue }
+}
+
+/// 邮箱订阅会员类型
+enum EmailMembershipTier: String, Codable, CaseIterable, Identifiable {
+    case none = "无"
+    case pro = "Pro"
+    case ultra5x = "Ultra5x"
+    case ultra20x = "Ultra20x"
+
+    var id: String { rawValue }
+
+    static func fromString(_ raw: String) -> EmailMembershipTier {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let exact = Self(rawValue: trimmed) { return exact }
+        let normalized = trimmed.lowercased().replacingOccurrences(of: " ", with: "")
+        switch normalized {
+        case "pro": return .pro
+        case "ultra5x", "5x": return .ultra5x
+        case "ultra20x", "20x": return .ultra20x
+        default: return .none
+        }
+    }
 }
 
 enum FamilyPlanType: String, Codable, CaseIterable, Identifiable {
@@ -259,6 +282,10 @@ struct AccountRecord: Identifiable, Codable, Hashable {
     var saleStatus: EmailSaleStatus = .unsold
     /// 邮箱：订阅方式
     var subscriptionMethod: EmailSubscriptionMethod = .unset
+    /// 邮箱：订阅会员类型（Pro / Ultra5x / Ultra20x）
+    var membershipTier: EmailMembershipTier = .none
+    /// 邮箱：订阅到期时间（格式如 "1231" / "2026/12/31"）
+    var subscriptionExpiry: String = ""
     /// Apple ID：已订阅 App 关联的邮箱映射（Key 为 SubscribedApp.rawValue）
     var subscribedAppEmails: [String: String] = [:]
 
@@ -283,6 +310,8 @@ struct AccountRecord: Identifiable, Codable, Hashable {
         balanceCurrency: String = "",
         saleStatus: EmailSaleStatus = .unsold,
         subscriptionMethod: EmailSubscriptionMethod = .unset,
+        membershipTier: EmailMembershipTier = .none,
+        subscriptionExpiry: String = "",
         subscribedAppEmails: [String: String] = [:]
     ) {
         self.id = id
@@ -306,6 +335,8 @@ struct AccountRecord: Identifiable, Codable, Hashable {
         self.balanceCurrency = balanceCurrency
         self.saleStatus = saleStatus
         self.subscriptionMethod = subscriptionMethod
+        self.membershipTier = membershipTier
+        self.subscriptionExpiry = subscriptionExpiry
         self.subscribedAppEmails = SubscribedApp.sanitizeEmailMap(subscribedAppEmails, allowedApps: orderedApps)
     }
 
@@ -332,6 +363,8 @@ struct AccountRecord: Identifiable, Codable, Hashable {
         self.balanceCurrency = (try? c.decodeIfPresent(String.self, forKey: .balanceCurrency)) ?? ""
         self.saleStatus = (try? c.decodeIfPresent(String.self, forKey: .saleStatus)).flatMap(EmailSaleStatus.init(rawValue:)) ?? .unsold
         self.subscriptionMethod = (try? c.decodeIfPresent(String.self, forKey: .subscriptionMethod)).flatMap(EmailSubscriptionMethod.init(rawValue:)) ?? .unset
+        self.membershipTier = (try? c.decodeIfPresent(String.self, forKey: .membershipTier)).map(EmailMembershipTier.fromString) ?? .none
+        self.subscriptionExpiry = (try? c.decodeIfPresent(String.self, forKey: .subscriptionExpiry)) ?? ""
         self.subscribedAppEmails = SubscribedApp.sanitizeEmailMap(
             try? c.decodeIfPresent([String: String].self, forKey: .subscribedAppEmails),
             allowedApps: self.subscribedApps
@@ -365,6 +398,8 @@ struct AccountRecord: Identifiable, Codable, Hashable {
             copy.subscribedAppEmails = SubscribedApp.sanitizeEmailMap(copy.subscribedAppEmails, allowedApps: copy.subscribedApps)
             copy.saleStatus = .unsold
             copy.subscriptionMethod = .unset
+            copy.membershipTier = .none
+            copy.subscriptionExpiry = ""
         } else {
             copy.totpSecret = TOTPGenerator.normalizeBase32(copy.totpSecret)
             copy.cooldownEndAt = nil
@@ -372,6 +407,7 @@ struct AccountRecord: Identifiable, Codable, Hashable {
             copy.subscribedAppEmails = [:]
             copy.balanceAmount = ""
             copy.balanceCurrency = ""
+            copy.subscriptionExpiry = copy.subscriptionExpiry.trimmingCharacters(in: .whitespacesAndNewlines)
         }
         return copy
     }

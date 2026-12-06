@@ -98,8 +98,18 @@ struct VaultListView: View {
             for sale in EmailSaleStatus.allCases where store.records.contains(where: { $0.type == .email && $0.saleStatus == sale }) {
                 chips.append(("sale:\(sale.rawValue)", sale.rawValue))
             }
+            for tier in EmailMembershipTier.allCases where tier != .none && store.records.contains(where: { $0.type == .email && $0.membershipTier == tier }) {
+                chips.append(("tier:\(tier.rawValue)", tier.rawValue))
+            }
             for method in EmailSubscriptionMethod.allCases where method != .unset && store.records.contains(where: { $0.type == .email && $0.subscriptionMethod == method }) {
                 chips.append(("method:\(method.rawValue)", method.rawValue))
+            }
+            if store.records.contains(where: {
+                guard $0.type == .email && !$0.subscriptionExpiry.isEmpty else { return false }
+                let st = ExpiryDateHelper.parse($0.subscriptionExpiry).status
+                return st == .expired || st == .soon
+            }) {
+                chips.append(("expiring:email", "即将到期"))
             }
             if typeFilter == .email {
                 for app in SubscribedApp.allCases where store.records.contains(where: { $0.type == .email && store.appSubscriptions(forEmail: $0.email).contains(where: { $0.app == app }) }) {
@@ -132,7 +142,12 @@ struct VaultListView: View {
                         case "provider": if RegionHelper.emailProvider(for: r.email) != parts[1] { return false }
                         case "status": if r.status.rawValue != parts[1] { return false }
                         case "sale": if r.type != .email || r.saleStatus.rawValue != parts[1] { return false }
+                        case "tier": if r.type != .email || r.membershipTier.rawValue != parts[1] { return false }
                         case "method": if r.type != .email || r.subscriptionMethod.rawValue != parts[1] { return false }
+                        case "expiring":
+                            if r.type != .email || r.subscriptionExpiry.isEmpty { return false }
+                            let st = ExpiryDateHelper.parse(r.subscriptionExpiry).status
+                            if st != .expired && st != .soon { return false }
                         case "app":
                             if r.type == .appleID {
                                 if !r.subscribedApps.contains(where: { $0.rawValue == parts[1] }) { return false }
@@ -190,7 +205,8 @@ struct VaultListView: View {
         } else {
             let subs = store.appSubscriptions(forEmail: r.email)
             let subAppsText = subs.map { "\($0.app.rawValue) \($0.app.shortName) \($0.appleIDEmail)" }.joined(separator: " ")
-            extraText = "\(r.saleStatus.rawValue) \(r.subscriptionMethod.rawValue) \(subAppsText)"
+            let tierText = r.membershipTier == .none ? "" : r.membershipTier.rawValue
+            extraText = "\(r.saleStatus.rawValue) \(tierText) \(r.subscriptionMethod.rawValue) \(r.subscriptionExpiry) \(subAppsText)"
         }
         let haystack = [
             r.email, r.effectiveRecoveryEmail, r.region, r.birthday,
@@ -485,6 +501,9 @@ struct VaultListView: View {
             },
             onAdjustCooldown72h: { hours in
                 store.adjustAccountCooldown72h(accountID: record.id, byHours: hours)
+            },
+            onRenewEmail: {
+                store.renewEmailAccount(id: record.id, months: 1)
             }
         )
     }
@@ -687,6 +706,7 @@ private struct AccountCardView: View {
     let onStartResetCooldown72h: () -> Void
     let onClearCooldown72h: () -> Void
     let onAdjustCooldown72h: (Int) -> Void
+    let onRenewEmail: () -> Void
 
     private func masked(_ s: String) -> String {
         guard !s.isEmpty else { return "—" }
@@ -697,34 +717,38 @@ private struct AccountCardView: View {
         VStack(alignment: .leading, spacing: 9) {
             // Decluttered Top Row: Type Pill + Non-Normal Status + Pin + More Menu
             HStack(spacing: 6) {
-                if record.type == .appleID {
-                    let flag = RegionHelper.flag(for: record.region)
-                    Text("\(flag) \(record.region.isEmpty ? "Apple ID" : record.region)")
-                        .font(.caption2.weight(.semibold))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(Color.green.opacity(0.13))
-                        .foregroundStyle(.green)
-                        .clipShape(Capsule())
-                } else {
-                    Text(RegionHelper.emailProvider(for: record.email))
-                        .font(.caption2.weight(.semibold))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(Color(.tertiarySystemFill))
-                        .foregroundStyle(.secondary)
-                        .clipShape(Capsule())
-                }
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 5) {
+                        if record.type == .appleID {
+                            let flag = RegionHelper.flag(for: record.region)
+                            Text("\(flag) \(record.region.isEmpty ? "Apple ID" : record.region)")
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color.green.opacity(0.13))
+                                .foregroundStyle(.green)
+                                .clipShape(Capsule())
+                                .fixedSize(horizontal: true, vertical: false)
+                        } else {
+                            Text(RegionHelper.emailProvider(for: record.email))
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color(.tertiarySystemFill))
+                                .foregroundStyle(.secondary)
+                                .clipShape(Capsule())
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
 
-                if record.status != .normal {
-                    StatusPill(status: record.status)
-                }
+                        if record.status != .normal {
+                            StatusPill(status: record.status)
+                        }
 
-                if record.type == .email {
-                    EmailSalePills(sale: record.saleStatus, method: record.subscriptionMethod)
+                        if record.type == .email {
+                            EmailSalePills(sale: record.saleStatus, method: record.subscriptionMethod, tier: record.membershipTier)
+                        }
+                    }
                 }
-
-                Spacer()
 
                 Button(action: onTogglePin) {
                     Image(systemName: record.pinned ? "star.fill" : "star")
@@ -755,6 +779,12 @@ private struct AccountCardView: View {
                         } label: {
                             Label(record.cooldownEndAt == nil ? "开启 72h 限购倒计时" : "重置 72h 限购倒计时", systemImage: "timer")
                         }
+                    } else {
+                        Button {
+                            onRenewEmail()
+                        } label: {
+                            Label("订阅续期 +1 月", systemImage: "calendar.badge.plus")
+                        }
                     }
                 } label: {
                     Image(systemName: "ellipsis.circle")
@@ -782,6 +812,8 @@ private struct AccountCardView: View {
                         Text("🎂 \(record.birthday)")
                             .font(.system(.caption, design: .monospaced))
                             .foregroundStyle(.secondary)
+                    } else if record.type == .email && !record.subscriptionExpiry.isEmpty {
+                        ExpiryBadgeView(raw: record.subscriptionExpiry)
                     }
                 }
 

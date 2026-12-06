@@ -152,7 +152,23 @@ struct AccountDetailSheet: View {
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
                                     Spacer()
-                                    EmailSalePills(sale: r.saleStatus, method: r.subscriptionMethod)
+                                    EmailSalePills(sale: r.saleStatus, method: r.subscriptionMethod, tier: r.membershipTier)
+                                }
+
+                                Divider()
+
+                                HStack(spacing: 8) {
+                                    Text("订阅到期时间")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                    ExpiryBadgeView(raw: r.subscriptionExpiry)
+                                    Button("+1月") {
+                                        store.renewEmailAccount(id: r.id, months: 1)
+                                    }
+                                    .font(.caption2.weight(.semibold))
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
                                 }
 
                                 let subs = store.appSubscriptions(forEmail: r.email)
@@ -367,6 +383,8 @@ struct AccountEditSheet: View {
     @State private var balanceCurrency: String
     @State private var saleStatus: EmailSaleStatus
     @State private var subscriptionMethod: EmailSubscriptionMethod
+    @State private var membershipTier: EmailMembershipTier
+    @State private var subscriptionExpiry: String
 
     init(existing: AccountRecord?) {
         self.existing = existing
@@ -395,6 +413,8 @@ struct AccountEditSheet: View {
         _balanceCurrency = State(initialValue: rec.balanceCurrency)
         _saleStatus = State(initialValue: rec.saleStatus)
         _subscriptionMethod = State(initialValue: rec.subscriptionMethod)
+        _membershipTier = State(initialValue: rec.membershipTier)
+        _subscriptionExpiry = State(initialValue: rec.subscriptionExpiry)
     }
 
     var body: some View {
@@ -460,6 +480,18 @@ struct AccountEditSheet: View {
                         }
 
                         VStack(alignment: .leading, spacing: 6) {
+                            Text("订阅会员类型")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Picker("订阅会员类型", selection: $membershipTier) {
+                                ForEach(EmailMembershipTier.allCases) { tier in
+                                    Text(tier.rawValue).tag(tier)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                        }
+
+                        VStack(alignment: .leading, spacing: 6) {
                             Text("订阅方式")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
@@ -469,6 +501,13 @@ struct AccountEditSheet: View {
                                 }
                             }
                             .pickerStyle(.segmented)
+                        }
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("订阅到期时间")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            SubscriptionExpiryEditor(expiry: $subscriptionExpiry)
                         }
                     }
                 } else {
@@ -597,6 +636,8 @@ struct AccountEditSheet: View {
             balanceCurrency: type == .appleID ? balanceCurrency.trimmingCharacters(in: .whitespacesAndNewlines) : "",
             saleStatus: type == .email ? saleStatus : .unsold,
             subscriptionMethod: type == .email ? subscriptionMethod : .unset,
+            membershipTier: type == .email ? membershipTier : .none,
+            subscriptionExpiry: type == .email ? subscriptionExpiry : "",
             subscribedAppEmails: type == .appleID ? (existing?.subscribedAppEmails ?? [:]) : [:]
         ).sanitized
 

@@ -615,6 +615,15 @@ final class VaultStore: ObservableObject {
         showToast(pinned ? "已置顶账号" : "已取消置顶")
     }
 
+    func renewEmailAccount(id: UUID, months: Int = 1) {
+        guard let idx = records.firstIndex(where: { $0.id == id }), records[idx].type == .email else { return }
+        let next = ExpiryDateHelper.renew(records[idx].subscriptionExpiry, addingMonths: months)
+        records[idx].subscriptionExpiry = next
+        records[idx].updatedAt = Date()
+        persist()
+        showToast("已续期 +\(months) 月（到期 \(ExpiryDateHelper.parse(next).formatted)）")
+    }
+
     func importAccounts(_ incoming: [AccountRecord], strategy: DuplicateImportStrategy) -> (added: Int, updated: Int, skipped: Int) {
         var added = 0
         var updated = 0
@@ -836,9 +845,10 @@ final class VaultStore: ObservableObject {
     func assignAccountAsFamilyMember(_ record: AccountRecord, toGroupID groupID: UUID, expiry: String = "", note: String = "") {
         guard familyGroups.contains(where: { $0.id == groupID }) else { return }
         let cleanNote = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanExpiry = expiry.trimmingCharacters(in: .whitespacesAndNewlines)
         let member = FamilyMember(
             email: record.email,
-            expiry: expiry.trimmingCharacters(in: .whitespacesAndNewlines),
+            expiry: cleanExpiry.isEmpty ? record.subscriptionExpiry : cleanExpiry,
             password: record.password,
             note: cleanNote.isEmpty ? record.notes : cleanNote
         )
@@ -1335,7 +1345,9 @@ final class VaultStore: ObservableObject {
                 notes: "示例邮箱（带辅助邮箱与 2FA）",
                 pinned: true,
                 saleStatus: .sold,
-                subscriptionMethod: .card
+                subscriptionMethod: .card,
+                membershipTier: .pro,
+                subscriptionExpiry: "2026/12/31"
             )
         ]
 

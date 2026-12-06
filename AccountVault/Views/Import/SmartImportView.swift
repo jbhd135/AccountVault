@@ -20,6 +20,10 @@ struct SmartImportView: View {
     @State private var defaultStatus: AccountStatus = .normal
     @State private var duplicateStrategy: DuplicateImportStrategy = .skip
     @State private var batchTag = ""
+    @State private var defaultMembershipTier: EmailMembershipTier = .none
+    @State private var defaultSubscriptionMethod: EmailSubscriptionMethod = .unset
+    @State private var defaultSaleStatus: EmailSaleStatus = .unsold
+    @State private var defaultSubscriptionExpiry = ""
 
     @State private var rawFamilyText = ""
     @State private var parsedFamilies: [FamilyGroup] = []
@@ -177,6 +181,67 @@ struct SmartImportView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 10))
                     .onChange(of: batchTag) { _, _ in reparseAccounts() }
             }
+
+            // 批量邮箱订阅设置（会员类型 / 订阅方式 / 销售状态 / 到期时间）
+            VStack(alignment: .leading, spacing: 8) {
+                Text("邮箱批量默认（粘贴后自动应用，下方单条可微调）")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+
+                HStack(spacing: 6) {
+                    Menu {
+                        ForEach(EmailMembershipTier.allCases) { tier in
+                            Button(tier.rawValue) {
+                                defaultMembershipTier = tier
+                                for idx in parsedAccounts.indices where parsedAccounts[idx].record.type == .email {
+                                    parsedAccounts[idx].record.membershipTier = tier
+                                }
+                            }
+                        }
+                    } label: {
+                        optionChip(title: "会员", value: defaultMembershipTier.rawValue)
+                    }
+
+                    Menu {
+                        ForEach(EmailSubscriptionMethod.allCases) { m in
+                            Button(m.rawValue) {
+                                defaultSubscriptionMethod = m
+                                for idx in parsedAccounts.indices where parsedAccounts[idx].record.type == .email {
+                                    parsedAccounts[idx].record.subscriptionMethod = m
+                                }
+                            }
+                        }
+                    } label: {
+                        optionChip(title: "订阅", value: defaultSubscriptionMethod.rawValue)
+                    }
+
+                    Menu {
+                        ForEach(EmailSaleStatus.allCases) { st in
+                            Button(st.rawValue) {
+                                defaultSaleStatus = st
+                                for idx in parsedAccounts.indices where parsedAccounts[idx].record.type == .email {
+                                    parsedAccounts[idx].record.saleStatus = st
+                                }
+                            }
+                        }
+                    } label: {
+                        optionChip(title: "销售", value: defaultSaleStatus.rawValue)
+                    }
+
+                    Spacer(minLength: 0)
+                }
+
+                SubscriptionExpiryEditor(expiry: $defaultSubscriptionExpiry, compact: true)
+                    .onChange(of: defaultSubscriptionExpiry) { _, newVal in
+                        let clean = newVal.trimmingCharacters(in: .whitespacesAndNewlines)
+                        for idx in parsedAccounts.indices where parsedAccounts[idx].record.type == .email {
+                            parsedAccounts[idx].record.subscriptionExpiry = clean
+                        }
+                    }
+            }
+            .padding(10)
+            .background(Color(.secondarySystemGroupedBackground))
+            .clipShape(RoundedRectangle(cornerRadius: 12))
 
             // Live Preview Cards
             if parsedAccounts.isEmpty {
@@ -342,6 +407,47 @@ struct SmartImportView: View {
                 }
                 .font(.caption2)
                 .foregroundStyle(.secondary)
+            }
+
+            if r.type == .email {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Menu {
+                            ForEach(EmailMembershipTier.allCases) { tier in
+                                Button(tier.rawValue) {
+                                    candidate.wrappedValue.record.membershipTier = tier
+                                }
+                            }
+                        } label: {
+                            inlineChip(title: "会员", value: r.membershipTier.rawValue, tint: r.membershipTier == .none ? .secondary : .orange)
+                        }
+
+                        Menu {
+                            ForEach(EmailSubscriptionMethod.allCases) { m in
+                                Button(m.rawValue) {
+                                    candidate.wrappedValue.record.subscriptionMethod = m
+                                }
+                            }
+                        } label: {
+                            inlineChip(title: "订阅", value: r.subscriptionMethod.rawValue, tint: r.subscriptionMethod == .unset ? .secondary : .blue)
+                        }
+
+                        Menu {
+                            ForEach(EmailSaleStatus.allCases) { st in
+                                Button(st.rawValue) {
+                                    candidate.wrappedValue.record.saleStatus = st
+                                }
+                            }
+                        } label: {
+                            inlineChip(title: "销售", value: r.saleStatus.rawValue, tint: r.saleStatus == .sold ? .pink : .secondary)
+                        }
+
+                        Spacer(minLength: 0)
+                    }
+
+                    SubscriptionExpiryEditor(expiry: candidate.record.subscriptionExpiry, compact: true)
+                }
+                .padding(.top, 2)
             }
 
             if !item.unrecognizedTokens.isEmpty {
@@ -510,10 +616,37 @@ struct SmartImportView: View {
     }
 
     private func reparseAccounts() {
-        parsedAccounts = SmartParser.parseAccounts(
+        var next = SmartParser.parseAccounts(
             from: rawAccountText,
             defaultStatus: defaultStatus,
             defaultTag: batchTag
+        )
+        let cleanExpiry = defaultSubscriptionExpiry.trimmingCharacters(in: .whitespacesAndNewlines)
+        for idx in next.indices where next[idx].record.type == .email {
+            next[idx].record.membershipTier = defaultMembershipTier
+            next[idx].record.subscriptionMethod = defaultSubscriptionMethod
+            next[idx].record.saleStatus = defaultSaleStatus
+            next[idx].record.subscriptionExpiry = cleanExpiry
+        }
+        parsedAccounts = next
+    }
+
+    private func inlineChip(title: String, value: String, tint: Color) -> some View {
+        HStack(spacing: 3) {
+            Text(title)
+                .foregroundStyle(.secondary)
+            Text(value)
+                .fontWeight(.semibold)
+                .foregroundStyle(tint)
+        }
+        .font(.caption2)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(Color(.systemBackground))
+        .clipShape(Capsule())
+        .overlay(
+            Capsule()
+                .stroke(Color(.separator).opacity(0.35), lineWidth: 0.6)
         )
     }
 
@@ -525,7 +658,7 @@ struct SmartImportView: View {
         .font(.caption2)
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
-        .background(Color(.secondarySystemGroupedBackground))
+        .background(Color(.tertiarySystemGroupedBackground))
         .clipShape(RoundedRectangle(cornerRadius: 10))
     }
 }

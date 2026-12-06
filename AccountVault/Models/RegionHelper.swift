@@ -204,6 +204,15 @@ enum ExpiryDateHelper {
             return String(format: "%04d%02d%02d", y, m, d)
         }
     }
+
+    /// 将日历选择器的日期格式化为 `YYYY/MM/DD`
+    static func formatPickerDate(_ date: Date) -> String {
+        let cal = Calendar.current
+        let y = cal.component(.year, from: date)
+        let m = cal.component(.month, from: date)
+        let d = cal.component(.day, from: date)
+        return String(format: "%04d/%02d/%02d", y, m, d)
+    }
 }
 
 enum Cooldown72hState: Equatable {

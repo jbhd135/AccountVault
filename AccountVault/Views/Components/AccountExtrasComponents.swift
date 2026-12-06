@@ -474,10 +474,29 @@ struct BalanceEditorRow: View {
     }
 }
 
-/// 邮箱销售状态与订阅方式胶囊
+/// 邮箱销售状态、会员类型与订阅方式胶囊
 struct EmailSalePills: View {
     let sale: EmailSaleStatus
     let method: EmailSubscriptionMethod
+    var tier: EmailMembershipTier = .none
+
+    private var tierTint: Color {
+        switch tier {
+        case .none: return .secondary
+        case .pro: return .orange
+        case .ultra5x: return .blue
+        case .ultra20x: return .indigo
+        }
+    }
+
+    private var methodTint: Color {
+        switch method {
+        case .unset: return .secondary
+        case .card: return .purple
+        case .appleID: return .blue
+        case .shared: return .teal
+        }
+    }
 
     var body: some View {
         let saleTint: Color = sale == .sold ? .pink : .secondary
@@ -490,8 +509,18 @@ struct EmailSalePills: View {
             .clipShape(Capsule())
             .fixedSize(horizontal: true, vertical: false)
 
+        if tier != .none {
+            Text(tier.rawValue)
+                .font(.caption2.weight(.bold))
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(tierTint.opacity(0.15))
+                .foregroundStyle(tierTint)
+                .clipShape(Capsule())
+                .fixedSize(horizontal: true, vertical: false)
+        }
+
         if method != .unset {
-            let methodTint: Color = method == .card ? .purple : .blue
             Text(method.rawValue)
                 .font(.caption2.weight(.semibold))
                 .padding(.horizontal, 7)
@@ -501,5 +530,114 @@ struct EmailSalePills: View {
                 .clipShape(Capsule())
                 .fixedSize(horizontal: true, vertical: false)
         }
+    }
+}
+
+/// 邮箱订阅到期时间编辑器（支持手输、日历挑选与快捷延月）
+struct SubscriptionExpiryEditor: View {
+    @Binding var expiry: String
+    var compact: Bool = false
+
+    @State private var showCalendar = false
+
+    private var cleanExpiry: String {
+        expiry.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var calendarBinding: Binding<Date> {
+        Binding(
+            get: { ExpiryDateHelper.parse(cleanExpiry).date ?? Date() },
+            set: { newDate in
+                expiry = ExpiryDateHelper.formatPickerDate(newDate)
+                withAnimation(.easeOut(duration: 0.18)) {
+                    showCalendar = false
+                }
+            }
+        )
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: compact ? 6 : 8) {
+            HStack(spacing: 8) {
+                TextField("订阅到期(如 2026/12/31 或 1231)", text: $expiry)
+                    .font(compact ? .system(.caption, design: .monospaced) : .system(.subheadline, design: .monospaced))
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .padding(.horizontal, compact ? 8 : 10)
+                    .padding(.vertical, compact ? 6 : 8)
+                    .background(Color(.systemBackground))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8)
+                            .stroke(Color(.separator).opacity(0.45), lineWidth: 0.7)
+                    )
+
+                Button {
+                    withAnimation(.snappy(duration: 0.2)) {
+                        showCalendar.toggle()
+                    }
+                } label: {
+                    Image(systemName: showCalendar ? "calendar.badge.checkmark" : "calendar")
+                        .font(.subheadline)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, compact ? 6 : 8)
+                        .background(showCalendar ? Color.accentColor.opacity(0.16) : Color(.tertiarySystemFill))
+                        .foregroundStyle(showCalendar ? Color.accentColor : Color.primary)
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("通过日历选择订阅到期日")
+            }
+
+            HStack(spacing: 6) {
+                quickExtendButton("+1月", months: 1)
+                quickExtendButton("+3月", months: 3)
+                quickExtendButton("+1年", months: 12)
+
+                if !cleanExpiry.isEmpty {
+                    Button("清除") {
+                        expiry = ""
+                    }
+                    .font(.caption2.weight(.medium))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3.5)
+                    .background(Color.red.opacity(0.12))
+                    .foregroundStyle(.red)
+                    .clipShape(Capsule())
+                    .buttonStyle(.plain)
+                }
+
+                Spacer(minLength: 4)
+
+                if !cleanExpiry.isEmpty {
+                    ExpiryBadgeView(raw: cleanExpiry)
+                }
+            }
+
+            if showCalendar {
+                DatePicker(
+                    "选择到期日期",
+                    selection: calendarBinding,
+                    displayedComponents: .date
+                )
+                .datePickerStyle(.graphical)
+                .labelsHidden()
+                .background(Color(.systemBackground))
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+            }
+        }
+    }
+
+    private func quickExtendButton(_ title: String, months: Int) -> some View {
+        Button(title) {
+            expiry = ExpiryDateHelper.renew(cleanExpiry, addingMonths: months)
+        }
+        .font(.caption2.weight(.semibold))
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3.5)
+        .background(Color.accentColor.opacity(0.12))
+        .foregroundStyle(Color.accentColor)
+        .clipShape(Capsule())
+        .buttonStyle(.plain)
     }
 }
