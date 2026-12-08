@@ -536,7 +536,7 @@ enum ExcelCodec {
                     cur = ""
                 } else if ch == "\r" {
                     // ignore CR
-                } else if ch == "\n" {
+                } else if ch == "\n" || ch == "\r\n" {
                     row.append(cur.trimmingCharacters(in: .whitespaces))
                     rows.append(row)
                     row = []
