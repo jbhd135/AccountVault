@@ -228,12 +228,12 @@ struct VaultListView: View {
                         flatContent
                     }
                 }
-                .padding(.horizontal, 14)
+                .padding(.horizontal, VaultTheme.pagePadding)
                 .padding(.vertical, 10)
             }
             .background(Color(.systemGroupedBackground))
             .navigationTitle("账号库")
-            .navigationBarTitleDisplayMode(.inline)
+            .navigationBarTitleDisplayMode(.large)
             .searchable(text: $searchText, prompt: "秒搜邮箱、土耳其、密保、1974、备注...")
             .onAppear {
                 applyExternalFocusIfNeeded()
@@ -251,11 +251,19 @@ struct VaultListView: View {
                     .accessibilityLabel(store.hideSecrets ? "显示密码" : "隐藏密码")
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        showingCreateSheet = true
+                    Menu {
+                        Button {
+                            showingCreateSheet = true
+                        } label: {
+                            Label("手动新建账号", systemImage: "square.and.pencil")
+                        }
+                        Button(action: onJumpToImport) {
+                            Label("智能粘贴 / Excel 导入", systemImage: "doc.on.clipboard")
+                        }
                     } label: {
                         Image(systemName: "plus.circle.fill")
                             .font(.title3)
+                            .symbolRenderingMode(.hierarchical)
                     }
                 }
             }
@@ -506,6 +514,74 @@ struct VaultListView: View {
                 store.renewEmailAccount(id: record.id, months: 1)
             }
         )
+        .contextMenu { accountContextMenu(for: record) }
+    }
+
+    /// 长按卡片的完整操作菜单（复制、置顶、备注、编组、删除——删除可在提示条中撤销）
+    @ViewBuilder
+    private func accountContextMenu(for record: AccountRecord) -> some View {
+        Section {
+            Button {
+                store.copy(record.email, label: "账号邮箱")
+            } label: {
+                Label("复制邮箱", systemImage: "envelope")
+            }
+            Button {
+                store.copy(record.password, label: "密码")
+            } label: {
+                Label("复制密码", systemImage: "key")
+            }
+            Button {
+                store.copy(ClipboardHelper.formatStandardCopyText(for: record), label: "统一排版文本")
+            } label: {
+                Label("统一格式复制", systemImage: "doc.on.doc")
+            }
+            if record.hasTOTP {
+                Button {
+                    store.copyLiveTOTP(secret: record.effectiveTOTPSecret)
+                } label: {
+                    Label("复制 2FA 验证码", systemImage: "lock.rotation")
+                }
+            }
+        }
+        if record.type == .appleID {
+            Section {
+                ForEach(record.securityQuestions.filter { !$0.answer.isEmpty }) { q in
+                    Button {
+                        store.copy(q.answer, label: "密保(\(q.label))")
+                    } label: {
+                        Label("复制密保 · \(q.label)", systemImage: "questionmark.bubble")
+                    }
+                }
+            }
+        }
+        Section {
+            Button {
+                store.togglePin(accountID: record.id)
+            } label: {
+                Label(record.pinned ? "取消置顶" : "置顶", systemImage: record.pinned ? "pin.slash" : "pin")
+            }
+            Button {
+                noteEditingRecord = record
+            } label: {
+                Label(record.notes.isEmpty ? "添加备注" : "编辑备注", systemImage: "note.text")
+            }
+            Button {
+                assigningRecord = record
+            } label: {
+                Label("编入家庭组", systemImage: "person.3")
+            }
+            Button {
+                editingRecord = record
+            } label: {
+                Label("编辑", systemImage: "pencil")
+            }
+        }
+        Button(role: .destructive) {
+            store.deleteAccount(id: record.id)
+        } label: {
+            Label("删除", systemImage: "trash")
+        }
     }
 
     private func focusEmailInFlatMode(_ target: String) {
@@ -524,35 +600,21 @@ struct VaultListView: View {
         externalFocusEmail = nil
     }
 
+    @ViewBuilder
     private var emptyStateCard: some View {
-        VStack(spacing: 12) {
-            Image(systemName: "tray")
-                .font(.system(size: 36))
-                .foregroundStyle(.secondary)
-            Text(store.records.isEmpty && store.familyGroups.isEmpty ? "账号库还是空的" : "没有找到匹配的账号")
-                .font(.headline)
-            Text(store.records.isEmpty && store.familyGroups.isEmpty ? "支持粘贴邮箱/2FA/Apple ID 智能自动排版，或直接导入 Excel 文件" : "换个关键词试试")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-
-            if store.records.isEmpty {
-                HStack(spacing: 10) {
-                    Button("智能粘贴导入", action: onJumpToImport)
-                        .buttonStyle(.borderedProminent)
-                    Button("载入演示数据") {
-                        store.loadSyntheticDemoData()
-                    }
-                    .buttonStyle(.bordered)
-                }
-                .font(.caption.weight(.medium))
-            }
+        if store.records.isEmpty && store.familyGroups.isEmpty {
+            EmptyStateView(
+                systemImage: "tray",
+                title: "账号库还是空的",
+                message: "粘贴邮箱 / 2FA / Apple ID 会自动识别排版，也可以直接导入 Excel",
+                primaryTitle: "智能导入",
+                primaryAction: onJumpToImport,
+                secondaryTitle: "载入演示数据",
+                secondaryAction: { store.loadSyntheticDemoData() }
+            )
+        } else {
+            EmptyStateView(systemImage: "magnifyingglass", title: "没有找到匹配的账号", message: "换个关键词，或清除上方筛选")
         }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 36)
-        .padding(.horizontal, 20)
-        .background(Color(.secondarySystemGroupedBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 18))
     }
 }
 
@@ -676,13 +738,7 @@ private struct VaultFamilyTreeCard: View {
                 .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
-        .padding(13)
-        .background(Color(.secondarySystemGroupedBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 16))
-        .overlay(
-            RoundedRectangle(cornerRadius: 16)
-                .stroke(Color(.separator).opacity(0.25), lineWidth: 0.6)
-        )
+        .vaultCard(padding: 13, radius: 18)
     }
 }
 
@@ -1010,12 +1066,6 @@ private struct AccountCardView: View {
                 .buttonStyle(.plain)
             }
         }
-        .padding(13)
-        .background(Color(.secondarySystemGroupedBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 16))
-        .overlay(
-            RoundedRectangle(cornerRadius: 16)
-                .stroke(Color(.separator).opacity(0.24), lineWidth: 0.6)
-        )
+        .vaultCard(padding: 13, radius: 18)
     }
 }

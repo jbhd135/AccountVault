@@ -14,6 +14,7 @@ struct SmartImportView: View {
     @Binding var importMode: ImportTabMode
     let onImportedAccounts: () -> Void
     let onImportedFamilies: () -> Void
+    var onClose: (() -> Void)? = nil
 
     @State private var rawAccountText = ""
     @State private var parsedAccounts: [ParsedAccountCandidate] = []
@@ -54,6 +55,11 @@ struct SmartImportView: View {
             .navigationTitle("智能导入与排版")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                if let onClose {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button("关闭", action: onClose)
+                    }
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         showingFileImporter = true

@@ -12,6 +12,12 @@ enum DuplicateImportStrategy: String, CaseIterable, Identifiable {
 }
 
 
+/// 提示条里的可选按钮（例如删除后的「撤销」）
+struct ToastAction {
+    let title: String
+    let handler: () -> Void
+}
+
 @MainActor
 final class VaultStore: ObservableObject {
     @Published var records: [AccountRecord] = [] {
@@ -29,8 +35,11 @@ final class VaultStore: ObservableObject {
     @Published var settings: VaultSettings = VaultSettings()
     @Published var hideSecrets: Bool = true
     @Published var isLocked: Bool = false
+    @Published var lockErrorMessage: String?
     @Published var toastMessage: String?
+    @Published var toastAction: ToastAction?
     @Published var boundSyncFileName: String?
+    @Published var isFileSyncing: Bool = false
 
     // Cloud Account & Sync State
     @Published var cloudSession: SupabaseSession?
@@ -51,6 +60,11 @@ final class VaultStore: ObservableObject {
     private var autoCloudSyncTask: Task<Void, Never>?
     private var reminderRefreshTask: Task<Void, Never>?
     private var didRunStartupMaintenance = false
+    private var fileSyncTask: Task<Void, Never>?
+    private var fileSyncRunning = false
+    private var fileSyncPendingRerun = false
+    private var backgroundedAt: Date?
+    private var isAuthenticating = false
 
     // 邮箱索引缓存：数据变化时自动失效，避免列表渲染时反复线性扫描
     private var recordEmailIndexCache: [String: AccountRecord]?
@@ -260,7 +274,7 @@ final class VaultStore: ObservableObject {
         }
     }
 
-    func syncCloudNow(silent: Bool = false) async {
+    func syncCloudNow(silent: Bool = false, allowSessionRefresh: Bool = true) async {
         guard let config = activeSupabaseConfig,
               var session = cloudSession,
               let vaultKey = cloudVaultKey,
@@ -336,15 +350,33 @@ final class VaultStore: ObservableObject {
                 }
             }
         } catch let err as SupabaseError {
-            cloudSyncError = err.localizedDescription
             if case .sessionExpired = err {
+                // 1st: try to silently refresh the token and run the sync once more.
+                if allowSessionRefresh, let current = cloudSession {
+                    do {
+                        let refreshed = try await cloudService.refreshSession(config: config, refreshToken: current.refreshToken)
+                        self.cloudSession = refreshed
+                        cloudService.saveStoredCredentials(session: refreshed, vaultKey: vaultKey, saltBase64: saltB64)
+                        isCloudSyncing = false
+                        await syncCloudNow(silent: silent, allowSessionRefresh: false)
+                        return
+                    } catch {
+                        // fall through to soft sign-out below
+                    }
+                }
+                // 2nd: refresh failed → keep all local data, drop to offline mode instead of kicking to the login screen.
                 cloudService.clearStoredCredentials()
                 cloudSession = nil
                 cloudVaultKey = nil
                 cloudSaltBase64 = nil
-                isOfflineMode = false
-                UserDefaults.standard.set(false, forKey: offlineModeKey)
+                isOfflineMode = true
+                UserDefaults.standard.set(true, forKey: offlineModeKey)
+                settings.lastCloudSyncDescription = "登录已过期"
+                cloudSyncError = "云端登录已过期，本机数据已保留。请到「设置」重新登录。"
+                showToast("云端登录已过期，请到「设置」重新登录（本机数据不受影响）")
+                return
             }
+            cloudSyncError = err.localizedDescription
             if !silent {
                 showToast(err.localizedDescription)
             }
@@ -817,10 +849,8 @@ final class VaultStore: ObservableObject {
     func persist(triggerCloudSync: Bool = true) {
         let db = currentDatabaseSnapshot()
         storage.saveDatabase(db)
-        if triggerCloudSync && settings.autoSyncEnabled && boundSyncFileName != nil {
-            writeToBoundSyncFile(silent: true)
-        }
         if triggerCloudSync {
+            scheduleFileSync()
             scheduleAutoCloudSync()
         }
         scheduleReminderRefresh()
@@ -828,18 +858,31 @@ final class VaultStore: ObservableObject {
 
     // MARK: - Toast & Clipboard
 
-    func showToast(_ message: String) {
+    func showToast(_ message: String, action: ToastAction? = nil) {
         toastTask?.cancel()
-        withAnimation(.easeOut(duration: 0.18)) {
+        withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
             toastMessage = message
+            toastAction = action
         }
+        let seconds: UInt64 = action == nil ? 2_200_000_000 : 5_000_000_000
         toastTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 2_200_000_000)
+            try? await Task.sleep(nanoseconds: seconds)
             guard !Task.isCancelled else { return }
             withAnimation(.easeIn(duration: 0.2)) {
                 self?.toastMessage = nil
+                self?.toastAction = nil
             }
         }
+    }
+
+    func performToastAction() {
+        guard let action = toastAction else { return }
+        toastTask?.cancel()
+        withAnimation(.easeIn(duration: 0.15)) {
+            toastMessage = nil
+            toastAction = nil
+        }
+        action.handler()
     }
 
     func copy(_ text: String, label: String) {
@@ -848,7 +891,7 @@ final class VaultStore: ObservableObject {
             showToast("暂无可复制的\(label)")
             return
         }
-        ClipboardHelper.copy(trimmed, clearAfterSeconds: settings.clipboardClearSeconds)
+        ClipboardHelper.copy(trimmed, clearAfterSeconds: settings.clipboardClearSeconds, localOnly: settings.clipboardLocalOnly)
         if settings.clipboardClearSeconds > 0 {
             showToast("已复制\(label)（\(settings.clipboardClearSeconds)秒后自动清空）")
         } else {
@@ -893,10 +936,23 @@ final class VaultStore: ObservableObject {
     }
 
     func deleteAccount(id: UUID) {
-        records.removeAll { $0.id == id }
+        guard let idx = records.firstIndex(where: { $0.id == id }) else { return }
+        let removed = records.remove(at: idx)
         deletedRecordIDs[id.uuidString] = Date()
         persist()
-        showToast("已删除记录")
+        showToast("已删除 \(removed.email)", action: ToastAction(title: "撤销") { [weak self] in
+            self?.restoreDeletedAccount(removed, at: idx)
+        })
+    }
+
+    private func restoreDeletedAccount(_ record: AccountRecord, at index: Int) {
+        guard !records.contains(where: { $0.id == record.id }) else { return }
+        var restored = record
+        restored.updatedAt = Date() // newer than the tombstone, so it also survives cloud merge
+        deletedRecordIDs.removeValue(forKey: restored.id.uuidString)
+        records.insert(restored, at: min(index, records.count))
+        persist()
+        showToast("已恢复 \(record.email)")
     }
 
     func togglePin(accountID: UUID) {
@@ -972,6 +1028,9 @@ final class VaultStore: ObservableObject {
                     added += 1
                 }
             } else {
+                if records.contains(where: { $0.id == clean.id }) {
+                    clean.id = UUID()
+                }
                 deletedRecordIDs.removeValue(forKey: clean.id.uuidString)
                 records.insert(clean, at: 0)
                 added += 1
@@ -1023,10 +1082,33 @@ final class VaultStore: ObservableObject {
     }
 
     func deleteFamilyGroup(id: UUID) {
-        familyGroups.removeAll { $0.id == id }
+        guard let idx = familyGroups.firstIndex(where: { $0.id == id }) else { return }
+        let removed = familyGroups.remove(at: idx)
         deletedFamilyGroupIDs[id.uuidString] = Date()
         persist()
-        showToast("已删除家庭组")
+        let title = removed.name.isEmpty ? "家庭组" : removed.name
+        showToast("已删除「\(title)」", action: ToastAction(title: "撤销") { [weak self] in
+            self?.restoreDeletedFamilyGroup(removed, at: idx)
+        })
+    }
+
+    private func restoreDeletedFamilyGroup(_ group: FamilyGroup, at index: Int) {
+        guard !familyGroups.contains(where: { $0.id == group.id }) else { return }
+        var restored = group
+        restored.updatedAt = Date()
+        deletedFamilyGroupIDs.removeValue(forKey: restored.id.uuidString)
+        familyGroups.insert(restored, at: min(index, familyGroups.count))
+        persist()
+        showToast("已恢复「\(group.name.isEmpty ? "家庭组" : group.name)」")
+    }
+
+    func toggleFamilyPin(groupID: UUID) {
+        guard let idx = familyGroups.firstIndex(where: { $0.id == groupID }) else { return }
+        familyGroups[idx].pinned.toggle()
+        familyGroups[idx].updatedAt = Date()
+        let pinned = familyGroups[idx].pinned
+        persist()
+        showToast(pinned ? "已置顶家庭组" : "已取消置顶")
     }
 
     func updateFamilyGroupNote(groupID: UUID, note: String) {
@@ -1182,11 +1264,20 @@ final class VaultStore: ObservableObject {
     func removeFamilyMember(groupID: UUID, memberIndex: Int) {
         guard let gIdx = familyGroups.firstIndex(where: { $0.id == groupID }),
               familyGroups[gIdx].members.indices.contains(memberIndex) else { return }
-        let removedEmail = familyGroups[gIdx].members[memberIndex].email
-        familyGroups[gIdx].members.remove(at: memberIndex)
+        let groupID = familyGroups[gIdx].id
+        let removed = familyGroups[gIdx].members.remove(at: memberIndex)
         familyGroups[gIdx].updatedAt = Date()
         persist()
-        showToast("已删除子账号 \(removedEmail)")
+        showToast("已移除子账号 \(removed.email)", action: ToastAction(title: "撤销") { [weak self] in
+            guard let self,
+                  let g = self.familyGroups.firstIndex(where: { $0.id == groupID }),
+                  !self.familyGroups[g].members.contains(where: { $0.id == removed.id }) else { return }
+            let pos = min(memberIndex, self.familyGroups[g].members.count)
+            self.familyGroups[g].members.insert(removed, at: pos)
+            self.familyGroups[g].updatedAt = Date()
+            self.persist()
+            self.showToast("已恢复子账号 \(removed.email)")
+        })
     }
 
     func renewFamilyMember(groupID: UUID, memberIndex: Int, months: Int = 1) {
@@ -1426,6 +1517,9 @@ final class VaultStore: ObservableObject {
                 deletedFamilyGroupIDs.removeValue(forKey: g.id.uuidString)
                 familyGroups[existingIdx] = g
             } else {
+                if familyGroups.contains(where: { $0.id == g.id }) {
+                    g.id = UUID()
+                }
                 deletedFamilyGroupIDs.removeValue(forKey: g.id.uuidString)
                 familyGroups.insert(g, at: 0)
             }
@@ -1467,87 +1561,138 @@ final class VaultStore: ObservableObject {
             let bookmarkData = try url.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil)
             UserDefaults.standard.set(bookmarkData, forKey: bookmarkKey)
             boundSyncFileName = url.lastPathComponent
-            if url.pathExtension.lowercased() == "csv" {
-                settings.syncFormat = .csv
-            } else {
-                settings.syncFormat = .xlsx
-            }
-
-            if let existingData = try? Data(contentsOf: url), !existingData.isEmpty {
-                if let imported = try? ExcelCodec.importFile(data: existingData, fileExtension: url.pathExtension) {
-                    if !imported.records.isEmpty {
-                        _ = importAccounts(imported.records, strategy: .skip)
-                    }
-                    if !imported.familyGroups.isEmpty {
-                        _ = importFamilyGroups(imported.familyGroups)
-                    }
-                }
-            }
-
-            let outData = buildCurrentSyncData()
-            try outData.write(to: url, options: .atomic)
-            updateSyncTimestamp(note: "已绑定并双向同步")
+            settings.syncFormat = url.pathExtension.lowercased() == "csv" ? .csv : .xlsx
+            // New file → no shared history yet. The first sync only adds rows the phone doesn't have.
+            settings.fileSyncBaseline = [:]
             persist(triggerCloudSync: false)
-            showToast("已绑定网盘文件：\(url.lastPathComponent)")
+            Task { await performFileSync(userInitiated: true) }
         } catch {
             showToast("绑定网盘文件失败：\(error.localizedDescription)")
         }
     }
 
     func syncWithBoundFile() {
-        guard let url = resolveBoundURL() else {
+        guard boundSyncFileName != nil else {
             showToast("请先绑定 iCloud Drive / OneDrive 里的 Excel 文件")
             return
         }
-        let accessed = url.startAccessingSecurityScopedResource()
-        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+        Task { await performFileSync(userInitiated: true) }
+    }
 
-        do {
-            var pulledRecords = 0
-            var pulledGroups = 0
-            if let data = try? Data(contentsOf: url), !data.isEmpty {
-                let imported = try ExcelCodec.importFile(data: data, fileExtension: url.pathExtension)
-                if !imported.records.isEmpty {
-                    let res = importAccounts(imported.records, strategy: .skip)
-                    pulledRecords = res.added
-                }
-                if !imported.familyGroups.isEmpty {
-                    pulledGroups = importFamilyGroups(imported.familyGroups)
-                }
-            }
-
-            let outData = buildCurrentSyncData()
-            try outData.write(to: url, options: .atomic)
-            updateSyncTimestamp(note: "双向同步完成")
-            persist(triggerCloudSync: false)
-            showToast("同步完成（合并 \(pulledGroups) 组家庭组 / 新增 \(pulledRecords) 条账号）")
-        } catch {
-            showToast("同步失败：\(error.localizedDescription)")
+    /// Called whenever the sync format changes: old fingerprints no longer describe the file.
+    func syncFormatDidChange() {
+        settings.fileSyncBaseline = [:]
+        persist(triggerCloudSync: false)
+        if boundSyncFileName != nil && settings.autoSyncEnabled {
+            scheduleFileSync(delaySeconds: 0.3)
         }
     }
 
-    func writeToBoundSyncFile(silent: Bool = false) {
-        guard let url = resolveBoundURL() else { return }
+    /// Debounced background sync with the bound file (read → 3-way merge → write).
+    func scheduleFileSync(delaySeconds: Double = 1.5) {
+        guard settings.autoSyncEnabled, boundSyncFileName != nil else { return }
+        fileSyncTask?.cancel()
+        fileSyncTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delaySeconds * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            await self?.performFileSync(userInitiated: false)
+        }
+    }
+
+    func performFileSync(userInitiated: Bool) async {
+        guard let url = resolveBoundURL() else {
+            if userInitiated { showToast("请先绑定 iCloud Drive / OneDrive 里的 Excel 文件") }
+            return
+        }
+        if fileSyncRunning {
+            fileSyncPendingRerun = true
+            return
+        }
+        fileSyncRunning = true
+        isFileSyncing = true
+        defer {
+            fileSyncRunning = false
+            isFileSyncing = false
+            if fileSyncPendingRerun {
+                fileSyncPendingRerun = false
+                scheduleFileSync(delaySeconds: 0.5)
+            }
+        }
+
         let accessed = url.startAccessingSecurityScopedResource()
         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
 
+        let ext = url.pathExtension
         do {
-            let outData = buildCurrentSyncData()
-            try outData.write(to: url, options: .atomic)
-            updateSyncTimestamp(note: "已自动写回网盘")
-            if !silent {
-                showToast("已同步到网盘文件")
+            // 1. Read + parse off the main thread.
+            let parsed: (ExcelImportResult?, Date?) = try await Task.detached(priority: .utility) { () async throws -> (ExcelImportResult?, Date?) in
+                let read = try BoundFileIO.read(url: url)
+                guard let data = read.data, !data.isEmpty else { return (nil, read.modifiedAt) }
+                let imported = try ExcelCodec.importFile(data: data, fileExtension: ext)
+                return (imported, read.modifiedAt)
+            }.value
+
+            // 2. Three-way merge on the main actor (fast, no awaits → no interleaving edits).
+            var outcomeText = "表格与手机一致"
+            if let fileResult = parsed.0 {
+                let outcome = FileSyncEngine.reconcile(
+                    localRecords: records,
+                    localGroups: familyGroups,
+                    deletedRecordTombstones: Set(deletedRecordIDs.keys),
+                    deletedGroupTombstones: Set(deletedFamilyGroupIDs.keys),
+                    file: fileResult,
+                    baseline: settings.fileSyncBaseline,
+                    fileModifiedAt: parsed.1
+                )
+                if outcome.changedLocalData {
+                    records = outcome.records.map { $0.sanitized }
+                    familyGroups = outcome.familyGroups
+                    let now = Date()
+                    for id in outcome.deletedRecordIDs { deletedRecordIDs[id.uuidString] = now }
+                    for id in outcome.deletedGroupIDs { deletedFamilyGroupIDs[id.uuidString] = now }
+                }
+                outcomeText = outcome.summary
+                if outcome.skippedSuspiciousDeletions {
+                    showToast("表格里一次少了很多行，为安全起见未同步删除，请检查表格")
+                }
+                if outcome.changedLocalData {
+                    storage.saveDatabase(currentDatabaseSnapshot()) // keep the merge even if the write below fails
+                    scheduleAutoCloudSync()
+                }
+            }
+
+            // 3. Export + coordinated write off the main thread.
+            let snapshotRecords = records
+            let snapshotGroups = familyGroups
+            let format = settings.syncFormat
+            try await Task.detached(priority: .utility) { () async throws -> Void in
+                let data: Data
+                switch format {
+                case .xlsx: data = ExcelCodec.exportXLSX(records: snapshotRecords, familyGroups: snapshotGroups)
+                case .csv: data = ExcelCodec.exportAccountsCSV(records: snapshotRecords)
+                }
+                try BoundFileIO.write(data, to: url)
+            }.value
+
+            settings.fileSyncBaseline = ExcelCodec.syncBaseline(records: snapshotRecords, familyGroups: snapshotGroups, format: format)
+            updateSyncTimestamp(note: outcomeText)
+            storage.saveDatabase(currentDatabaseSnapshot())
+            if userInitiated {
+                showToast("网盘表格已同步 · \(outcomeText)")
             }
         } catch {
-            if !silent {
-                showToast("写回网盘失败：\(error.localizedDescription)")
+            updateSyncTimestamp(note: "同步失败")
+            if userInitiated {
+                showToast("网盘同步失败：\(error.localizedDescription)")
             }
         }
     }
 
     func unbindSyncFile() {
+        fileSyncTask?.cancel()
         UserDefaults.standard.removeObject(forKey: bookmarkKey)
         boundSyncFileName = nil
+        settings.fileSyncBaseline = [:]
         settings.lastSyncDescription = "已解除网盘文件绑定"
         persist(triggerCloudSync: false)
         showToast("已解除绑定")
@@ -1569,15 +1714,6 @@ final class VaultStore: ObservableObject {
             }
         } catch {
             showToast("导入文件失败：\(error.localizedDescription)")
-        }
-    }
-
-    private func buildCurrentSyncData() -> Data {
-        switch settings.syncFormat {
-        case .xlsx:
-            return ExcelCodec.exportXLSX(records: records, familyGroups: familyGroups)
-        case .csv:
-            return ExcelCodec.exportAccountsCSV(records: records)
         }
     }
 
@@ -1610,24 +1746,100 @@ final class VaultStore: ObservableObject {
     // MARK: - Face ID Authentication
 
     func authenticateWithBiometrics() {
+        guard isLocked, !isAuthenticating else { return }
         let context = LAContext()
         context.localizedFallbackTitle = "使用设备密码"
         var error: NSError?
 
         guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error) else {
-            isLocked = false
+            if error?.code == LAError.Code.passcodeNotSet.rawValue {
+                // No passcode on this device → the lock can never be satisfied; turn it off instead of locking the user out.
+                settings.faceIDEnabled = false
+                isLocked = false
+                persist(triggerCloudSync: false)
+                showToast("设备未设置锁屏密码，已自动关闭 Face ID 锁")
+            } else {
+                // Fail closed: stay locked and let the user retry.
+                lockErrorMessage = error?.localizedDescription ?? "暂时无法验证身份，请稍后重试"
+            }
             return
         }
 
+        isAuthenticating = true
+        lockErrorMessage = nil
         context.evaluatePolicy(
             .deviceOwnerAuthentication,
             localizedReason: "验证身份以解锁账号保险箱"
-        ) { [weak self] success, _ in
+        ) { [weak self] success, evalError in
             Task { @MainActor in
+                guard let self else { return }
+                self.isAuthenticating = false
                 if success {
-                    self?.isLocked = false
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        self.isLocked = false
+                    }
+                    self.lockErrorMessage = nil
+                } else if let laError = evalError as? LAError,
+                          laError.code == .userCancel || laError.code == .appCancel || laError.code == .systemCancel {
+                    self.lockErrorMessage = nil
+                } else {
+                    self.lockErrorMessage = evalError?.localizedDescription
                 }
             }
+        }
+    }
+
+    /// Turning the lock ON requires a successful authentication first, so users can't lock themselves out.
+    func setFaceIDEnabled(_ enabled: Bool) {
+        guard enabled else {
+            settings.faceIDEnabled = false
+            isLocked = false
+            persist(triggerCloudSync: false)
+            return
+        }
+        let context = LAContext()
+        var error: NSError?
+        guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error) else {
+            showToast("无法开启：\(error?.localizedDescription ?? "设备未设置锁屏密码")")
+            return
+        }
+        context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "验证身份以开启 Face ID 锁") { [weak self] success, _ in
+            Task { @MainActor in
+                guard let self else { return }
+                if success {
+                    self.settings.faceIDEnabled = true
+                    self.persist(triggerCloudSync: false)
+                    self.showToast("已开启 Face ID 锁")
+                }
+            }
+        }
+    }
+
+    /// Central scene-phase handling: privacy blur is done by the view; locking honours the grace period.
+    func handleScenePhase(_ phase: ScenePhase) {
+        guard !requiresAuthGate else { return }
+        switch phase {
+        case .background:
+            if backgroundedAt == nil {
+                backgroundedAt = Date()
+            }
+        case .active:
+            scheduleReminderRefresh(immediate: true)
+            if settings.faceIDEnabled, let since = backgroundedAt,
+               Date().timeIntervalSince(since) >= Double(settings.lockGraceSeconds) {
+                isLocked = true
+            }
+            backgroundedAt = nil
+            if isLocked {
+                authenticateWithBiometrics()
+            }
+            if cloudSession != nil && settings.cloudSyncAutoEnabled {
+                Task { await syncCloudNow(silent: true) }
+            }
+            // Pick up edits made in Excel on the computer while the app was away.
+            scheduleFileSync(delaySeconds: 0.6)
+        default:
+            break
         }
     }
 

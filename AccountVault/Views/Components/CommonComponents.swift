@@ -30,45 +30,52 @@ struct ExportBinaryDocument: FileDocument {
 struct FilterChipButton: View {
     let title: String
     let isSelected: Bool
+    var count: Int? = nil
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
-            Text(title)
-                .font(.caption.weight(isSelected ? .semibold : .medium))
-                .padding(.horizontal, 11)
-                .padding(.vertical, 5.5)
-                .background(isSelected ? Color.accentColor : Color(.secondarySystemGroupedBackground))
-                .foregroundStyle(isSelected ? Color.white : Color.secondary)
-                .clipShape(Capsule())
-                .overlay(
-                    Capsule()
-                        .stroke(isSelected ? Color.clear : Color(.separator).opacity(0.28), lineWidth: 0.7)
-                )
+            HStack(spacing: 5) {
+                Text(title)
+                if let count {
+                    Text("\(count)")
+                        .font(.caption2.weight(.bold).monospacedDigit())
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Capsule().fill(isSelected ? Color.white.opacity(0.25) : Color.primary.opacity(0.07)))
+                }
+            }
+            .font(.footnote.weight(isSelected ? .semibold : .medium))
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(
+                Capsule().fill(isSelected ? Color.accentColor : Color(.secondarySystemGroupedBackground))
+            )
+            .foregroundStyle(isSelected ? Color.white : Color.primary.opacity(0.75))
+            .overlay(
+                Capsule().strokeBorder(isSelected ? Color.clear : Color.primary.opacity(0.08), lineWidth: 0.6)
+            )
+            .animation(.easeOut(duration: 0.15), value: isSelected)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressableStyle())
     }
 }
 
 struct FamilyPlanBadge: View {
     let plan: FamilyPlanType
 
-    private var color: Color {
-        switch plan {
-        case .fiveX: return .blue
-        case .twentyX: return .purple
-        case .pro: return .orange
-        }
-    }
-
     var body: some View {
+        let color = VaultTheme.tint(for: plan)
         Text(plan.displayName)
-            .font(.caption2.weight(.bold))
-            .padding(.horizontal, 7)
+            .font(.system(.caption2, design: .rounded).weight(.heavy))
+            .padding(.horizontal, 8)
             .padding(.vertical, 3)
-            .background(color.opacity(0.16))
+            .background(
+                Capsule().fill(
+                    LinearGradient(colors: [color.opacity(0.22), color.opacity(0.12)], startPoint: .leading, endPoint: .trailing)
+                )
+            )
             .foregroundStyle(color)
-            .clipShape(Capsule())
             .fixedSize(horizontal: true, vertical: false)
     }
 }
@@ -76,22 +83,8 @@ struct FamilyPlanBadge: View {
 struct StatusPill: View {
     let status: AccountStatus
 
-    private var color: Color {
-        switch status {
-        case .normal: return .green
-        case .used, .backup: return .blue
-        case .locked, .disabled: return .red
-        }
-    }
-
     var body: some View {
-        Text(status.rawValue)
-            .font(.caption2.weight(.medium))
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background(color.opacity(0.14))
-            .foregroundStyle(color)
-            .clipShape(Capsule())
+        TagPill(text: status.rawValue, tint: VaultTheme.tint(for: status))
     }
 }
 
@@ -161,21 +154,43 @@ struct CopyableTextFieldRow: View {
 
 struct ToastBannerView: View {
     let message: String
+    var actionTitle: String? = nil
+    var onAction: (() -> Void)? = nil
 
     var body: some View {
-        Text(message)
-            .font(.caption.weight(.medium))
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
-            .background(Color.primary.opacity(0.92))
-            .foregroundStyle(Color(.systemBackground))
-            .clipShape(Capsule())
-            .shadow(color: .black.opacity(0.18), radius: 8, y: 4)
-            .transition(.move(edge: .bottom).combined(with: .opacity))
+        HStack(spacing: 12) {
+            Text(message)
+                .font(.subheadline.weight(.medium))
+                .lineLimit(2)
+                .multilineTextAlignment(.leading)
+            if let actionTitle, let onAction {
+                Button(action: onAction) {
+                    Text(actionTitle)
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Capsule().fill(Color.accentColor.opacity(0.18)))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.leading, 18)
+        .padding(.trailing, actionTitle == nil ? 18 : 8)
+        .padding(.vertical, 11)
+        .foregroundStyle(Color.white)
+        .background(
+            Capsule().fill(Color(white: 0.12).opacity(0.94))
+        )
+        .overlay(Capsule().strokeBorder(Color.white.opacity(0.08), lineWidth: 0.5))
+        .shadow(color: .black.opacity(0.22), radius: 16, y: 6)
+        .padding(.horizontal, 20)
+        .transition(.move(edge: .bottom).combined(with: .opacity))
     }
 }
 
 struct LockScreenOverlayView: View {
+    var errorMessage: String? = nil
     let onUnlock: () -> Void
 
     var body: some View {
@@ -184,37 +199,44 @@ struct LockScreenOverlayView: View {
                 .fill(.ultraThinMaterial)
                 .ignoresSafeArea()
 
-            VStack(spacing: 18) {
-                Image(systemName: "faceid")
-                    .font(.system(size: 48))
-                    .foregroundStyle(Color.accentColor)
-                    .padding(18)
-                    .background(Color.accentColor.opacity(0.14))
-                    .clipShape(RoundedRectangle(cornerRadius: 22))
+            VStack(spacing: 22) {
+                Spacer()
+                Image(systemName: "lock.shield.fill")
+                    .font(.system(size: 52, weight: .semibold))
+                    .foregroundStyle(
+                        LinearGradient(colors: [Color.accentColor, Color.accentColor.opacity(0.6)], startPoint: .top, endPoint: .bottom)
+                    )
+                    .frame(width: 104, height: 104)
+                    .background(Circle().fill(Color.accentColor.opacity(0.12)))
 
                 VStack(spacing: 6) {
                     Text("账号保险箱已锁定")
-                        .font(.headline)
-                    Text("请验证 Face ID 或设备密码以查看账号与 2FA")
-                        .font(.caption)
+                        .font(.system(.title3, design: .rounded).weight(.bold))
+                    Text("使用 Face ID 或设备密码解锁")
+                        .font(.subheadline)
                         .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
+                    if let errorMessage, !errorMessage.isEmpty {
+                        Text(errorMessage)
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                            .multilineTextAlignment(.center)
+                            .padding(.top, 4)
+                    }
                 }
+                Spacer()
 
                 Button(action: onUnlock) {
-                    Label("解锁账号保险箱", systemImage: "lock.open.fill")
-                        .font(.subheadline.weight(.semibold))
+                    Label("解锁", systemImage: "faceid")
+                        .font(.headline)
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 12)
+                        .padding(.vertical, 14)
                 }
                 .buttonStyle(.borderedProminent)
-                .clipShape(RoundedRectangle(cornerRadius: 14))
+                .buttonBorderShape(.capsule)
+                .padding(.horizontal, 32)
+                .padding(.bottom, 32)
             }
-            .padding(24)
-            .frame(maxWidth: 300)
-            .background(Color(.secondarySystemGroupedBackground))
-            .clipShape(RoundedRectangle(cornerRadius: 24))
-            .shadow(color: .black.opacity(0.15), radius: 20, y: 10)
+            .frame(maxWidth: 420)
         }
     }
 }

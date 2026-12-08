@@ -187,9 +187,13 @@ struct SyncSettingsView: View {
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Circle()
-                            .fill(store.boundSyncFileName != nil ? Color.green : Color.orange)
-                            .frame(width: 9, height: 9)
+                        if store.isFileSyncing {
+                            ProgressView()
+                        } else {
+                            Circle()
+                                .fill(store.boundSyncFileName != nil ? Color.green : Color.orange)
+                                .frame(width: 9, height: 9)
+                        }
                     }
 
                     Picker("同步格式", selection: $store.settings.syncFormat) {
@@ -198,12 +202,13 @@ struct SyncSettingsView: View {
                         }
                     }
                     .onChange(of: store.settings.syncFormat) { _, _ in
-                        store.persist(triggerCloudSync: false)
+                        store.syncFormatDidChange()
                     }
 
-                    Toggle("每次修改自动写回网盘表格", isOn: $store.settings.autoSyncEnabled)
-                        .onChange(of: store.settings.autoSyncEnabled) { _, _ in
+                    Toggle("自动双向同步（修改后、回到 App 时）", isOn: $store.settings.autoSyncEnabled)
+                        .onChange(of: store.settings.autoSyncEnabled) { _, enabled in
                             store.persist(triggerCloudSync: false)
+                            if enabled { store.scheduleFileSync(delaySeconds: 0.3) }
                         }
 
                     Button {
@@ -223,6 +228,7 @@ struct SyncSettingsView: View {
                             Label("立即双向同步网盘表格", systemImage: "arrow.triangle.2.circlepath")
                                 .fontWeight(.semibold)
                         }
+                        .disabled(store.isFileSyncing)
 
                         Button(role: .destructive) {
                             store.unbindSyncFile()
@@ -232,6 +238,8 @@ struct SyncSettingsView: View {
                     }
                 } header: {
                     Text("系统「文件」网盘联动（iCloud Drive / OneDrive）")
+                } footer: {
+                    Text("电脑上改过、加过或删掉的行，下次同步都会合并回手机；两边都改了同一行时取较新的一方。表格最后一列「记录ID / 组ID」用于识别同一条记录，请不要修改或删除。")
                 }
 
                 // 4. Excel Import & Export
@@ -263,11 +271,24 @@ struct SyncSettingsView: View {
                 }
 
                 // 5. Security & Privacy
-                Section("安全与隐私") {
-                    Toggle("启动 / 切回前台需要 Face ID 解锁", isOn: $store.settings.faceIDEnabled)
-                        .onChange(of: store.settings.faceIDEnabled) { _, _ in
+                Section {
+                    Toggle("Face ID / 设备密码锁", isOn: Binding(
+                        get: { store.settings.faceIDEnabled },
+                        set: { store.setFaceIDEnabled($0) }
+                    ))
+
+                    if store.settings.faceIDEnabled {
+                        Picker("离开多久后需要重新验证", selection: $store.settings.lockGraceSeconds) {
+                            Text("立即").tag(0)
+                            Text("30 秒").tag(30)
+                            Text("1 分钟").tag(60)
+                            Text("5 分钟").tag(300)
+                            Text("15 分钟").tag(900)
+                        }
+                        .onChange(of: store.settings.lockGraceSeconds) { _, _ in
                             store.persist(triggerCloudSync: false)
                         }
+                    }
 
                     Toggle("切到后台多任务自动模糊防偷窥", isOn: $store.settings.blurInBackground)
                         .onChange(of: store.settings.blurInBackground) { _, _ in
@@ -289,11 +310,22 @@ struct SyncSettingsView: View {
                         store.persist(triggerCloudSync: false)
                     }
 
+                    Toggle("复制内容仅留在本机（不经通用剪贴板同步到 Mac）", isOn: $store.settings.clipboardLocalOnly)
+                        .onChange(of: store.settings.clipboardLocalOnly) { _, _ in
+                            store.persist(triggerCloudSync: false)
+                        }
+
                     Button {
                         store.isLocked = true
+                        store.authenticateWithBiometrics()
                     } label: {
-                        Label("立即测试锁屏", systemImage: "lock.fill")
+                        Label("立即锁定", systemImage: "lock.fill")
                     }
+                    .disabled(!store.settings.faceIDEnabled)
+                } header: {
+                    Text("安全与隐私")
+                } footer: {
+                    Text("复制密码或验证码去别的 App 粘贴、再切回来时，在设定时间内不需要重新验证。")
                 }
 
                 // 6. Stats & Demo Helper
@@ -313,7 +345,7 @@ struct SyncSettingsView: View {
                     }
                 }
             }
-            .navigationTitle("云端与安全")
+            .navigationTitle("设置")
             .navigationBarTitleDisplayMode(.inline)
             .sheet(isPresented: $showingServerConfig) {
                 SupabaseServerConfigSheet()

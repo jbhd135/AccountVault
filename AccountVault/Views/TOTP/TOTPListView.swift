@@ -4,7 +4,7 @@ struct TOTPListView: View {
     @EnvironmentObject private var store: VaultStore
     @State private var searchText = ""
 
-    private var filteredItems: [(id: String, title: String, subtitle: String, secret: String)] {
+    private func filteredItems() -> [(id: String, title: String, subtitle: String, secret: String)] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let all = store.totpSources
         guard !q.isEmpty else { return all }
@@ -14,111 +14,135 @@ struct TOTPListView: View {
     }
 
     var body: some View {
+        let items = filteredItems()
+
         NavigationStack {
-            TimelineView(.periodic(from: .now, by: 1.0)) { context in
-                ScrollView {
-                    LazyVStack(spacing: 12) {
-                        if filteredItems.isEmpty {
-                            VStack(spacing: 10) {
-                                Image(systemName: "checkmark.shield")
-                                    .font(.system(size: 36))
-                                    .foregroundStyle(.secondary)
-                                Text("暂无 2FA 动态验证码")
-                                    .font(.headline)
-                                Text("在「导入」粘贴带 2FA 密钥或 2fa.live 链接的邮箱账号后，这里会自动离线计算 6 位实时验证码")
+            ScrollView {
+                LazyVStack(spacing: 12) {
+                    if items.isEmpty {
+                        EmptyStateView(
+                            systemImage: "lock.rotation",
+                            title: store.totpSources.isEmpty ? "还没有 2FA 验证码" : "没有匹配的账号",
+                            message: store.totpSources.isEmpty
+                                ? "导入带 2FA 密钥或 2fa.live 链接的邮箱后，这里会离线实时生成 6 位验证码"
+                                : "换个关键词试试"
+                        )
+                    } else {
+                        ForEach(items, id: \.id) { item in
+                            TOTPCodeCard(
+                                title: item.title,
+                                subtitle: item.subtitle,
+                                secret: item.secret,
+                                onCopyCode: { code in store.copy(code, label: "验证码 \(code)") },
+                                onCopyLink: { store.copy(TOTPGenerator.build2faLiveURL(item.secret), label: "2fa.live 链接") },
+                                onCopySecret: { store.copy(TOTPGenerator.formatGrouped(item.secret), label: "2FA 密钥") }
+                            )
+                        }
+
+                        Text("点卡片复制当前验证码 · 长按复制链接或密钥")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                            .padding(.top, 4)
+                    }
+                }
+                .padding(.horizontal, VaultTheme.pagePadding)
+                .padding(.vertical, 10)
+            }
+            .background(Color(.systemGroupedBackground))
+            .navigationTitle("验证码")
+            .navigationBarTitleDisplayMode(.large)
+            .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: "筛选邮箱")
+        }
+    }
+}
+
+private struct TOTPCodeCard: View {
+    let title: String
+    let subtitle: String
+    let secret: String
+    let onCopyCode: (String) -> Void
+    let onCopyLink: () -> Void
+    let onCopySecret: () -> Void
+
+    var body: some View {
+        // Each card ticks on its own, so the list itself never re-renders every second.
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            if let totp = TOTPGenerator.generate(secret: secret, at: context.date) {
+                let next = TOTPGenerator.generate(secret: secret, at: context.date.addingTimeInterval(TimeInterval(totp.period)))
+                let urgent = totp.remaining <= 5
+                let provider = RegionHelper.emailProvider(for: title)
+
+                Button {
+                    onCopyCode(totp.code)
+                } label: {
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack(spacing: 12) {
+                            MonogramAvatar(text: String(provider.prefix(1)), tint: VaultTheme.tint(forProvider: provider), size: 36)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(title)
+                                    .font(.system(.subheadline, design: .rounded).weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Text(subtitle)
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
-                                    .multilineTextAlignment(.center)
+                                    .lineLimit(1)
                             }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 40)
-                            .padding(.horizontal, 20)
-                            .background(Color(.secondarySystemGroupedBackground))
-                            .clipShape(RoundedRectangle(cornerRadius: 18))
-                        } else {
-                            ForEach(filteredItems, id: \.id) { item in
-                                if let totp = TOTPGenerator.generate(secret: item.secret, at: context.date) {
-                                    totpCard(item: item, totp: totp)
+                            Spacer(minLength: 8)
+                            CountdownRing(remaining: totp.remaining, period: totp.period, size: 30)
+                        }
+
+                        HStack(alignment: .lastTextBaseline) {
+                            Text(totp.formatted)
+                                .font(.system(size: 34, weight: .semibold, design: .rounded).monospacedDigit())
+                                .foregroundStyle(urgent ? Color.red : Color.primary)
+                                .contentTransition(.numericText())
+                                .animation(.snappy, value: totp.code)
+
+                            Spacer()
+
+                            if urgent, let next {
+                                VStack(alignment: .trailing, spacing: 1) {
+                                    Text("下一个")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                    Text(next.formatted)
+                                        .font(.system(.subheadline, design: .rounded).weight(.semibold).monospacedDigit())
+                                        .foregroundStyle(.secondary)
                                 }
+                                .transition(.opacity)
+                            } else {
+                                Label("复制", systemImage: "doc.on.doc")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(Color.accentColor)
                             }
                         }
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
+                    .vaultCard(padding: 14, radius: 20, highlighted: urgent)
                 }
-            }
-            .background(Color(.systemGroupedBackground))
-            .navigationTitle("2FA 动态验证码")
-            .navigationBarTitleDisplayMode(.inline)
-            .searchable(text: $searchText, prompt: "筛选 2FA 邮箱...")
-        }
-    }
-
-    private func totpCard(item: (id: String, title: String, subtitle: String, secret: String), totp: TOTPResult) -> some View {
-        let urgent = totp.remaining <= 5
-        let progress = CGFloat(totp.remaining) / CGFloat(totp.period)
-        let accent: Color = urgent ? Color.red : Color.accentColor
-
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .center, spacing: 10) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(item.title)
-                        .font(.system(.subheadline, design: .monospaced).weight(.semibold))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Text(item.subtitle)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-
-                Spacer()
-
-                ZStack {
-                    Circle()
-                        .stroke(Color(.tertiarySystemFill), lineWidth: 3)
-                    Circle()
-                        .trim(from: 0, to: progress)
-                        .stroke(accent, style: StrokeStyle(lineWidth: 3, lineCap: .round))
-                        .rotationEffect(.degrees(-90))
-                        .animation(.linear(duration: 0.3), value: totp.remaining)
-                    Text("\(totp.remaining)")
-                        .font(.caption2.monospacedDigit().weight(urgent ? .bold : .medium))
-                        .foregroundStyle(urgent ? Color.red : Color.secondary)
-                }
-                .frame(width: 34, height: 34)
-            }
-
-            HStack(alignment: .bottom) {
-                Text(totp.formatted)
-                    .font(.system(size: 28, weight: .bold, design: .monospaced))
-                    .foregroundStyle(accent)
-                    .monospacedDigit()
-
-                Spacer()
-
-                HStack(spacing: 6) {
-                    Button("复制2fa链接") {
-                        store.copy(TOTPGenerator.build2faLiveURL(item.secret), label: "2fa.live链接")
+                .buttonStyle(PressableStyle())
+                .contextMenu {
+                    Button {
+                        onCopyCode(totp.code)
+                    } label: {
+                        Label("复制当前验证码", systemImage: "doc.on.doc")
                     }
-                    .font(.caption2.weight(.medium))
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-
-                    Button("复制密钥") {
-                        store.copy(TOTPGenerator.formatGrouped(item.secret), label: "2FA密钥")
+                    if let next {
+                        Button {
+                            onCopyCode(next.code)
+                        } label: {
+                            Label("复制下一个验证码（\(next.formatted)）", systemImage: "forward")
+                        }
                     }
-                    .font(.caption2.weight(.medium))
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    Button(action: onCopyLink) {
+                        Label("复制 2fa.live 链接", systemImage: "link")
+                    }
+                    Button(action: onCopySecret) {
+                        Label("复制密钥", systemImage: "key")
+                    }
                 }
             }
-        }
-        .padding(14)
-        .background(Color(.secondarySystemGroupedBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 16))
-        .contentShape(RoundedRectangle(cornerRadius: 16))
-        .onTapGesture {
-            store.copy(totp.code, label: "2FA 验证码 \(totp.code)")
         }
     }
 }

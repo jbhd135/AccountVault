@@ -157,7 +157,7 @@ struct FamilyListView: View {
             }
             .background(Color(.systemGroupedBackground))
             .navigationTitle("家庭组")
-            .navigationBarTitleDisplayMode(.inline)
+            .navigationBarTitleDisplayMode(.large)
             .searchable(text: $searchText, prompt: "搜 5x/20x/Pro、Apple ID、主号、子账号或备注...")
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
@@ -169,13 +169,21 @@ struct FamilyListView: View {
                     .accessibilityLabel(store.hideSecrets ? "显示密码" : "隐藏密码")
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        showingCreateSheet = true
+                    Menu {
+                        Button {
+                            showingCreateSheet = true
+                        } label: {
+                            Label("新建家庭组", systemImage: "square.and.pencil")
+                        }
+                        Button(action: onJumpToFamilyImport) {
+                            Label("粘贴整组导入", systemImage: "doc.on.clipboard")
+                        }
                     } label: {
                         Image(systemName: "plus.circle.fill")
                             .font(.title3)
+                            .symbolRenderingMode(.hierarchical)
                     }
-                    .accessibilityLabel("新建家庭组")
+                    .accessibilityLabel("新建或导入家庭组")
                 }
             }
             .confirmationDialog(
@@ -446,34 +454,21 @@ struct FamilyListView: View {
         store.quickAddSubAccountsToFamily(groupID: group.id, members: parsed)
     }
 
+    @ViewBuilder
     private var emptyStateCard: some View {
-        VStack(spacing: 12) {
-            Image(systemName: "person.3")
-                .font(.system(size: 36))
-                .foregroundStyle(.secondary)
-            Text(store.familyGroups.isEmpty ? "还没有家庭组记录" : "没有找到匹配的家庭组")
-                .font(.headline)
-            Text("支持 5x / 20x / Pro 分类管理，可直接粘贴 7 行导入，或从账号库自由挑选 ID 与邮箱快捷组建")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-            if store.familyGroups.isEmpty {
-                HStack(spacing: 10) {
-                    Button("粘贴 7 行导入", action: onJumpToFamilyImport)
-                        .buttonStyle(.borderedProminent)
-                    Button("新建家庭组") {
-                        showingCreateSheet = true
-                    }
-                    .buttonStyle(.bordered)
-                }
-                .font(.caption.weight(.medium))
-            }
+        if store.familyGroups.isEmpty {
+            EmptyStateView(
+                systemImage: "person.3",
+                title: "还没有家庭组",
+                message: "支持 5x / 20x / Pro 分类管理。可直接粘贴 Excel 里的整组，或从账号库挑选 Apple ID 与邮箱组建",
+                primaryTitle: "粘贴整组导入",
+                primaryAction: onJumpToFamilyImport,
+                secondaryTitle: "新建家庭组",
+                secondaryAction: { showingCreateSheet = true }
+            )
+        } else {
+            EmptyStateView(systemImage: "magnifyingglass", title: "没有匹配的家庭组", message: "换个关键词，或切换上方筛选")
         }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 36)
-        .padding(.horizontal, 20)
-        .background(Color(.secondarySystemGroupedBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 18))
     }
 }
 
@@ -510,16 +505,7 @@ private struct FamilyGroupCardView: View {
                     .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
-        .padding(12)
-        .background(Color(.secondarySystemGroupedBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 16))
-        .overlay(
-            RoundedRectangle(cornerRadius: 16)
-                .stroke(
-                    isGroupHighlighted ? Color.accentColor : Color(.separator).opacity(0.28),
-                    lineWidth: isGroupHighlighted ? 1.6 : 0.6
-                )
-        )
+        .vaultCard(padding: 12, radius: 20, highlighted: isGroupHighlighted)
     }
 
     // MARK: Collapsed · 未展开模式（满车 8 行，未满车隐藏空位）

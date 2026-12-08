@@ -810,6 +810,12 @@ struct VaultSettings: Codable, Equatable {
     var appleIDLeadDays: Int = 3
     /// 临期提醒：邮箱会员到期提前天数
     var emailLeadDays: Int = 1
+    /// Face ID：离开 App 多少秒内回来无需重新验证（0 = 立即）
+    var lockGraceSeconds: Int = 60
+    /// 复制内容仅留在本机（不经通用剪贴板同步到 Mac）
+    var clipboardLocalOnly: Bool = true
+    /// 网盘表格同步基线：上次写入表格的每行指纹，键为 "a:<uuid>" / "g:<uuid>"
+    var fileSyncBaseline: [String: String] = [:]
 
     init(
         cloudDriveName: String = "iCloud Drive",
@@ -858,6 +864,9 @@ struct VaultSettings: Codable, Equatable {
         self.reminderMinute = min(59, max(0, (try? c.decodeIfPresent(Int.self, forKey: .reminderMinute)) ?? 0))
         self.appleIDLeadDays = max(0, (try? c.decodeIfPresent(Int.self, forKey: .appleIDLeadDays)) ?? 3)
         self.emailLeadDays = max(0, (try? c.decodeIfPresent(Int.self, forKey: .emailLeadDays)) ?? 1)
+        self.lockGraceSeconds = max(0, (try? c.decodeIfPresent(Int.self, forKey: .lockGraceSeconds)) ?? 60)
+        self.clipboardLocalOnly = (try? c.decodeIfPresent(Bool.self, forKey: .clipboardLocalOnly)) ?? true
+        self.fileSyncBaseline = (try? c.decodeIfPresent([String: String].self, forKey: .fileSyncBaseline)) ?? [:]
     }
 }
 

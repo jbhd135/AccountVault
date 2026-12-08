@@ -1,25 +1,41 @@
 import Foundation
 import Compression
+import CryptoKit
 
 struct ExcelImportResult {
     var records: [AccountRecord] = []
     var familyGroups: [FamilyGroup] = []
+    /// 从表格「记录ID / 组ID」列读到的 ID（电脑上新增的行没有）
+    var fileIDs: Set<UUID> = []
+    /// 每条导入记录 / 家庭组块的内容指纹，键为其 id
+    var fingerprints: [UUID: String] = [:]
+    /// 表格里是否包含本 App 的结构化账号表 / 家庭组表
+    var hasAccountSheet = false
+    var hasFamilySheet = false
 }
 
 enum ExcelCodec {
+    static let recordIDHeader = "记录ID(勿改)"
+    static let groupIDHeader = "组ID(勿改)"
+
     static let accountHeaders: [String] = [
         "类型", "账号邮箱", "密码", "2FA密钥", "辅助邮箱",
         "密保1(朋友)", "密保2(工作)", "密保3(父母)", "出生日期",
         "国家地区", "状态", "置顶", "标签", "备注", "72h开放时间",
-        "订阅App", "剩余金额", "币种", "销售状态", "订阅方式", "会员类型", "订阅到期时间"
+        "订阅App", "剩余金额", "币种", "销售状态", "订阅方式", "会员类型", "订阅到期时间", recordIDHeader
     ]
 
     static let familyHeaders: [String] = [
         "角色", "账号信息", "到期/续费备注", "到期状态", "72h限购开放", "套餐类型", "账号备注", "家庭组备注",
-        "订阅App", "剩余金额", "币种"
+        "订阅App", "剩余金额", "币种", groupIDHeader
     ]
 
-    private static func accountRow(_ r: AccountRecord) -> [String] {
+    /// 家庭组表中会自己变化的列（带组号的角色列、实时到期状态、ID）不计入指纹
+    private static let familyFingerprintColumns: [Int] = [1, 2, 4, 5, 6, 7, 8, 9, 10]
+    private static let familyIDColumn = 11
+
+    /// 一行账号数据（不含末尾的记录ID列），导出与指纹共用
+    static func accountRowCells(_ r: AccountRecord) -> [String] {
         let clean = r.sanitized
         let q1 = clean.securityQuestions.indices.contains(0) ? "\(clean.securityQuestions[0].label)：\(clean.securityQuestions[0].answer)" : ""
         let q2 = clean.securityQuestions.indices.contains(1) ? "\(clean.securityQuestions[1].label)：\(clean.securityQuestions[1].answer)" : ""
@@ -49,12 +65,110 @@ enum ExcelCodec {
         ]
     }
 
+    /// 一个家庭组在总表中的全部行（Apple ID 行、主号行、车位行），含末尾组ID列
+    static func familyBlockRows(_ g: FamilyGroup, index gIdx: Int) -> [[String]] {
+        var rows: [[String]] = []
+        let maxSlots = g.effectiveMaxSlots
+        let blank = Array(repeating: "", count: familyHeaders.count)
+        rows.append([
+            "组#\(gIdx + 1) 订阅Apple ID",
+            g.appleID.oneLineFormatted,
+            g.name.isEmpty ? g.renewalDate : g.name,
+            "\(g.filledCount)/\(maxSlots)车位",
+            Cooldown72hHelper.formatStorageDate(g.appleID.cooldownEndAt),
+            g.planType.rawValue,
+            g.appleID.notes,
+            g.notes,
+            SubscribedApp.formatWithEmails(g.appleID.subscribedApps, emails: g.appleID.subscribedAppEmails),
+            g.appleID.balanceAmount,
+            g.appleID.balanceCurrency,
+            g.id.uuidString
+        ])
+
+        let masterExp = ExpiryDateHelper.parse(g.masterAccount.expiry)
+        let masterInfo = [
+            g.masterAccount.email,
+            g.masterAccount.password,
+            g.masterAccount.totpSecret.isEmpty ? "" : TOTPGenerator.formatGrouped(g.masterAccount.totpSecret)
+        ].filter { !$0.isEmpty }.joined(separator: " ")
+        var masterRow = blank
+        masterRow[0] = "会员主账号"
+        masterRow[1] = masterInfo
+        masterRow[2] = g.masterAccount.expiry
+        masterRow[3] = masterExp.badgeText
+        masterRow[6] = g.masterAccount.notes
+        rows.append(masterRow)
+
+        for i in 0..<maxSlots {
+            var row = blank
+            row[0] = "子账号 #\(i + 1)"
+            if i < g.members.count, !g.members[i].email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let m = g.members[i]
+                row[1] = m.email
+                row[2] = m.expiry
+                row[3] = ExpiryDateHelper.parse(m.expiry).badgeText
+                row[6] = m.note
+            } else {
+                row[1] = "（空车位）"
+                row[3] = "可上车"
+            }
+            rows.append(row)
+        }
+        return rows
+    }
+
+    // MARK: - Fingerprints (two-way file sync)
+
+    private static func hash(_ text: String) -> String {
+        let digest = SHA256.hash(data: Data(text.utf8))
+        return digest.prefix(12).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func normalizedCell(_ s: String) -> String {
+        s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func accountFingerprint(cells: [String]) -> String {
+        hash(cells.map(normalizedCell).joined(separator: "\u{1F}"))
+    }
+
+    static func accountFingerprint(_ record: AccountRecord) -> String {
+        accountFingerprint(cells: accountRowCells(record))
+    }
+
+    static func familyFingerprint(blockRows: [[String]]) -> String {
+        let joined = blockRows.map { row in
+            familyFingerprintColumns.map { idx in
+                row.indices.contains(idx) ? normalizedCell(row[idx]) : ""
+            }.joined(separator: "\u{1F}")
+        }.joined(separator: "\u{1E}")
+        return hash(joined)
+    }
+
+    static func familyFingerprint(_ group: FamilyGroup) -> String {
+        familyFingerprint(blockRows: familyBlockRows(group, index: 0))
+    }
+
+    /// 同步写入表格后的基线（"a:<uuid>" / "g:<uuid>" → 指纹）
+    static func syncBaseline(records: [AccountRecord], familyGroups: [FamilyGroup], format: SyncFileFormat) -> [String: String] {
+        var map: [String: String] = [:]
+        for r in records {
+            map["a:\(r.id.uuidString)"] = accountFingerprint(r)
+        }
+        if format == .xlsx {
+            for g in familyGroups {
+                map["g:\(g.id.uuidString)"] = familyFingerprint(g)
+            }
+        }
+        return map
+    }
+
     // MARK: - Export UTF-8 BOM CSV (Excel-safe Chinese encoding)
 
     static func exportAccountsCSV(records: [AccountRecord]) -> Data {
         var rows: [[String]] = [accountHeaders]
         for r in records {
-            rows.append(accountRow(r))
+            rows.append(accountRowCells(r) + [r.id.uuidString])
         }
         let body = rows.map { $0.map(escapeCSVCell).joined(separator: ",") }.joined(separator: "\r\n")
         return Data(("\u{FEFF}" + body).utf8)
@@ -81,71 +195,30 @@ enum ExcelCodec {
         var familyStyles: [Int] = [1]
 
         for (gIdx, g) in familyGroups.enumerated() {
-            let maxSlots = g.effectiveMaxSlots
-            familyRows.append([
-                "组#\(gIdx + 1) 订阅Apple ID",
-                g.appleID.oneLineFormatted,
-                g.name.isEmpty ? g.renewalDate : g.name,
-                "\(g.filledCount)/\(maxSlots)车位",
-                Cooldown72hHelper.formatStorageDate(g.appleID.cooldownEndAt),
-                g.planType.rawValue,
-                g.appleID.notes,
-                g.notes,
-                SubscribedApp.formatWithEmails(g.appleID.subscribedApps, emails: g.appleID.subscribedAppEmails),
-                g.appleID.balanceAmount,
-                g.appleID.balanceCurrency
-            ])
-            familyStyles.append(2) // Green fill
-
-            let masterExp = ExpiryDateHelper.parse(g.masterAccount.expiry)
-            let masterInfo = [
-                g.masterAccount.email,
-                g.masterAccount.password,
-                g.masterAccount.totpSecret.isEmpty ? "" : TOTPGenerator.formatGrouped(g.masterAccount.totpSecret)
-            ].filter { !$0.isEmpty }.joined(separator: " ")
-
-            familyRows.append([
-                "会员主账号",
-                masterInfo,
-                g.masterAccount.expiry,
-                masterExp.badgeText,
-                "",
-                "",
-                g.masterAccount.notes,
-                "",
-                "", "", ""
-            ])
-            familyStyles.append(3) // Amber fill
-
-            for i in 0..<maxSlots {
-                if i < g.members.count, !g.members[i].email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    let m = g.members[i]
-                    let exp = ExpiryDateHelper.parse(m.expiry)
-                    familyRows.append(["子账号 #\(i + 1)", m.email, m.expiry, exp.badgeText, "", "", m.note, "", "", "", ""])
-                } else {
-                    familyRows.append(["子账号 #\(i + 1)", "（空车位）", "", "可上车", "", "", "", "", "", "", ""])
-                }
-                familyStyles.append(0)
+            let block = familyBlockRows(g, index: gIdx)
+            for (bIdx, row) in block.enumerated() {
+                familyRows.append(row)
+                familyStyles.append(bIdx == 0 ? 2 : (bIdx == 1 ? 3 : 0)) // 绿 / 橙 / 普通
             }
-            familyRows.append(["", "", "", "", "", "", "", "", "", "", ""])
+            familyRows.append(Array(repeating: "", count: familyHeaders.count))
             familyStyles.append(0)
         }
 
         let familySheetXML = buildWorksheetXML(
             rows: familyRows,
-            colWidths: [18, 66, 22, 18, 22, 10, 24, 26, 30, 12, 8],
+            colWidths: [18, 66, 22, 18, 22, 10, 24, 26, 30, 12, 8, 38],
             styleForRow: { rIdx in rIdx < familyStyles.count ? familyStyles[rIdx] : 0 }
         )
 
         // Sheet 2: 账号与AppleID
         var accountRows: [[String]] = [accountHeaders]
         for r in records {
-            accountRows.append(accountRow(r))
+            accountRows.append(accountRowCells(r) + [r.id.uuidString])
         }
 
         let accountSheetXML = buildWorksheetXML(
             rows: accountRows,
-            colWidths: [11, 30, 18, 38, 26, 16, 16, 16, 13, 11, 10, 8, 14, 22, 22, 30, 12, 8, 10, 10],
+            colWidths: [11, 30, 18, 38, 26, 16, 16, 16, 13, 11, 10, 8, 14, 22, 22, 30, 12, 8, 10, 10, 10, 14, 38],
             styleForRow: { rIdx in rIdx == 0 ? 1 : 0 }
         )
 
@@ -223,6 +296,10 @@ enum ExcelCodec {
             let part = interpretSheetRows(rows)
             combined.records.append(contentsOf: part.records)
             combined.familyGroups.append(contentsOf: part.familyGroups)
+            combined.fileIDs.formUnion(part.fileIDs)
+            combined.fingerprints.merge(part.fingerprints) { _, new in new }
+            combined.hasAccountSheet = combined.hasAccountSheet || part.hasAccountSheet
+            combined.hasFamilySheet = combined.hasFamilySheet || part.hasFamilySheet
         }
         return combined
     }
@@ -234,14 +311,16 @@ enum ExcelCodec {
 
         // Case A: Our structured Sheet 1 ("家庭组总表")
         if trimmedHeader.contains("角色") && trimmedHeader.contains("账号信息") {
-            let groups = parseStructuredFamilyRows(Array(nonEmpty.dropFirst()))
-            return ExcelImportResult(records: [], familyGroups: groups)
+            var result = parseStructuredFamilyRows(Array(nonEmpty.dropFirst()))
+            result.hasFamilySheet = true
+            return result
         }
 
         // Case B: Our structured Sheet 2 ("账号与AppleID")
         if trimmedHeader.contains("账号邮箱") && trimmedHeader.contains("密码") {
-            let records = parseStructuredAccountRows(header: trimmedHeader, dataRows: Array(nonEmpty.dropFirst()))
-            return ExcelImportResult(records: records, familyGroups: [])
+            var result = parseStructuredAccountRows(header: trimmedHeader, dataRows: Array(nonEmpty.dropFirst()))
+            result.hasAccountSheet = true
+            return result
         }
 
         // Case C: User's raw Excel layout — auto-detect 7-row Family Groups vs single-cell account rows
@@ -263,9 +342,17 @@ enum ExcelCodec {
         return ExcelImportResult(records: accounts, familyGroups: [])
     }
 
-    private static func parseStructuredFamilyRows(_ rows: [[String]]) -> [FamilyGroup] {
+    private static func parseStructuredFamilyRows(_ rows: [[String]]) -> ExcelImportResult {
+        var result = ExcelImportResult()
         var groups: [FamilyGroup] = []
         var current: FamilyGroup?
+        var currentBlock: [[String]] = []
+
+        func finishCurrent() {
+            guard let g = current else { return }
+            groups.append(g)
+            result.fingerprints[g.id] = familyFingerprint(blockRows: currentBlock)
+        }
 
         for row in rows {
             let role = row.indices.contains(0) ? row[0].trimmingCharacters(in: .whitespacesAndNewlines) : ""
@@ -279,9 +366,11 @@ enum ExcelCodec {
             let colApps = row.indices.contains(8) ? row[8].trimmingCharacters(in: .whitespacesAndNewlines) : ""
             let colBalance = row.indices.contains(9) ? row[9].trimmingCharacters(in: .whitespacesAndNewlines) : ""
             let colCurrency = row.indices.contains(10) ? row[10].trimmingCharacters(in: .whitespacesAndNewlines) : ""
+            let colGroupID = row.indices.contains(familyIDColumn) ? row[familyIDColumn].trimmingCharacters(in: .whitespacesAndNewlines) : ""
 
             if role.contains("Apple ID") || role.contains("订阅") {
-                if let g = current { groups.append(g) }
+                finishCurrent()
+                currentBlock = [row]
                 let parsedApple = SmartParser.parseSingleLine(info)?.record
                 let ren = SmartParser.firstMatch(right, pattern: #"(\d{8}|\d{4})"#, group: 1) ?? ""
                 let groupName = right.isEmpty ? "家庭组" : right
@@ -314,7 +403,12 @@ enum ExcelCodec {
                     members: [],
                     notes: colGroupNote
                 )
+                if let fileID = UUID(uuidString: colGroupID) {
+                    current?.id = fileID
+                    result.fileIDs.insert(fileID)
+                }
             } else if role.contains("主账号") || role.contains("主号") {
+                if current != nil { currentBlock.append(row) }
                 let parsedMaster = SmartParser.parseSingleLine(info)?.record
                 let masterNote = !colItemNote.isEmpty ? colItemNote : (parsedMaster?.notes ?? "")
                 current?.masterAccount = FamilyMasterAccount(
@@ -326,16 +420,18 @@ enum ExcelCodec {
                     notes: masterNote
                 )
             } else if role.contains("子账号") || role.contains("成员") {
+                if current != nil { currentBlock.append(row) }
                 if !info.isEmpty && !info.contains("空车位") {
                     current?.members.append(FamilyMember(email: info, expiry: right, note: colItemNote))
                 }
             }
         }
-        if let g = current { groups.append(g) }
-        return groups
+        finishCurrent()
+        result.familyGroups = groups
+        return result
     }
 
-    private static func parseStructuredAccountRows(header: [String], dataRows: [[String]]) -> [AccountRecord] {
+    private static func parseStructuredAccountRows(header: [String], dataRows: [[String]]) -> ExcelImportResult {
         func col(_ row: [String], _ name: String) -> String {
             guard let idx = header.firstIndex(of: name), idx < row.count else { return "" }
             return row[idx].trimmingCharacters(in: .whitespacesAndNewlines)
@@ -351,10 +447,13 @@ enum ExcelCodec {
             return SecurityQuestion(label: defaultLabel, answer: t)
         }
 
-        return dataRows.compactMap { row in
+        var result = ExcelImportResult()
+        let exportedColumns = Array(accountHeaders.dropLast())
+
+        for row in dataRows {
             let email = col(row, "账号邮箱")
             let password = col(row, "密码")
-            guard !email.isEmpty || !password.isEmpty else { return nil }
+            guard !email.isEmpty || !password.isEmpty else { continue }
 
             let typeStr = col(row, "类型")
             let isApple = typeStr.lowercased().contains("apple")
@@ -372,7 +471,7 @@ enum ExcelCodec {
             let cooldownEndAt = isApple ? Cooldown72hHelper.parseStorageDate(col(row, "72h开放时间")) : nil
             let parsedAppsAndEmails = isApple ? SubscribedApp.parseListWithEmails(col(row, "订阅App")) : (apps: [], emails: [:])
 
-            return AccountRecord(
+            var record = AccountRecord(
                 type: isApple ? .appleID : .email,
                 email: email,
                 password: password,
@@ -396,7 +495,15 @@ enum ExcelCodec {
                 subscriptionExpiry: isApple ? "" : col(row, "订阅到期时间"),
                 subscribedAppEmails: parsedAppsAndEmails.emails
             ).sanitized
+
+            if let fileID = UUID(uuidString: col(row, recordIDHeader)) {
+                record.id = fileID
+                result.fileIDs.insert(fileID)
+            }
+            result.fingerprints[record.id] = accountFingerprint(cells: exportedColumns.map { col(row, $0) })
+            result.records.append(record)
         }
+        return result
     }
 
     // MARK: - CSV Parser
