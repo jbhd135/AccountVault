@@ -479,6 +479,8 @@ struct EmailSalePills: View {
     let sale: EmailSaleStatus
     let method: EmailSubscriptionMethod
     var tier: EmailMembershipTier = .none
+    /// 传入后「未售 / 已售」标签可点按切换
+    var onToggleSale: (() -> Void)? = nil
 
     private var tierTint: Color {
         switch tier {
@@ -500,14 +502,32 @@ struct EmailSalePills: View {
 
     var body: some View {
         let saleTint: Color = sale == .sold ? .pink : .secondary
-        Text(sale.rawValue)
-            .font(.caption2.weight(.semibold))
-            .padding(.horizontal, 7)
-            .padding(.vertical, 3)
-            .background(saleTint.opacity(sale == .sold ? 0.14 : 0.10))
-            .foregroundStyle(saleTint)
-            .clipShape(Capsule())
-            .fixedSize(horizontal: true, vertical: false)
+        let salePill = HStack(spacing: 2) {
+            Text(sale.rawValue)
+            if onToggleSale != nil {
+                Image(systemName: "arrow.triangle.2.circlepath")
+                    .font(.system(size: 8, weight: .bold))
+                    .opacity(0.7)
+            }
+        }
+        .font(.caption2.weight(.semibold))
+        .padding(.horizontal, 7)
+        .padding(.vertical, 3)
+        .background(saleTint.opacity(sale == .sold ? 0.14 : 0.10))
+        .foregroundStyle(saleTint)
+        .clipShape(Capsule())
+        .fixedSize(horizontal: true, vertical: false)
+
+        if let onToggleSale {
+            Button(action: onToggleSale) {
+                salePill
+            }
+            .buttonStyle(PressableStyle())
+            .sensoryFeedback(.selection, trigger: sale)
+            .accessibilityHint("点按切换未售 / 已售")
+        } else {
+            salePill
+        }
 
         if tier != .none {
             Text(tier.rawValue)
@@ -610,7 +630,9 @@ struct SubscriptionExpiryEditor: View {
                 Spacer(minLength: 4)
 
                 if !cleanExpiry.isEmpty {
-                    ExpiryBadgeView(raw: cleanExpiry)
+                    RenewableExpiryBadge(raw: cleanExpiry) {
+                        expiry = ExpiryDateHelper.renewFromToday(cleanExpiry, addingMonths: 1)
+                    }
                 }
             }
 

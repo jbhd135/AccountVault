@@ -24,16 +24,23 @@ struct AccountVaultApp: App {
                 } else {
                     MainTabView()
                         .environmentObject(store)
-                        .blur(radius: (showPrivacyBlur || store.isLocked) ? 16 : 0)
+                        .blur(radius: (showPrivacyBlur || store.isLocked) ? 18 : 0)
                         .allowsHitTesting(!store.isLocked)
 
+                    if showPrivacyBlur && !store.isLocked {
+                        PrivacyShieldView()
+                            .transition(.opacity)
+                    }
+
                     if store.isLocked {
-                        LockScreenOverlayView {
+                        LockScreenOverlayView(errorMessage: store.lockErrorMessage) {
                             store.authenticateWithBiometrics()
                         }
+                        .transition(.opacity)
                     }
                 }
             }
+            .animation(.easeInOut(duration: 0.2), value: store.isLocked)
             .onAppear {
                 if !store.requiresAuthGate {
                     if store.isLocked {
@@ -48,29 +55,14 @@ struct AccountVaultApp: App {
                 switch newPhase {
                 case .active:
                     showPrivacyBlur = false
-                    if !store.requiresAuthGate {
-                        store.scheduleReminderRefresh(immediate: true)
-                        if store.isLocked {
-                            store.authenticateWithBiometrics()
-                        }
-                        if store.cloudSession != nil && store.settings.cloudSyncAutoEnabled {
-                            Task { await store.syncCloudNow(silent: true) }
-                        }
-                    }
-                case .inactive:
+                case .inactive, .background:
                     if !store.requiresAuthGate && store.settings.blurInBackground {
                         showPrivacyBlur = true
-                    }
-                case .background:
-                    if !store.requiresAuthGate && store.settings.blurInBackground {
-                        showPrivacyBlur = true
-                    }
-                    if !store.requiresAuthGate && store.settings.faceIDEnabled {
-                        store.isLocked = true
                     }
                 @unknown default:
                     break
                 }
+                store.handleScenePhase(newPhase)
             }
         }
     }

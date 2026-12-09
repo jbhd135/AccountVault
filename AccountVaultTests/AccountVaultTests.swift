@@ -848,4 +848,138 @@ final class AccountVaultTests: XCTestCase {
         XCTAssertTrue(digests.allSatisfy { $0.day >= Calendar.current.startOfDay(for: ref) })
         XCTAssertFalse(digests.isEmpty)
     }
+
+    // MARK: - Two-way Excel / CSV file sync
+
+    private func csvText(_ records: [AccountRecord]) -> String {
+        String(decoding: ExcelCodec.exportAccountsCSV(records: records), as: UTF8.self)
+    }
+
+    private func importCSV(_ text: String) throws -> ExcelImportResult {
+        try ExcelCodec.importFile(data: Data(text.utf8), fileExtension: "csv")
+    }
+
+    func testFileSyncPullsComputerEditAndKeepsPhoneEdit() throws {
+        let past = Date(timeIntervalSince1970: 1_700_000_000)
+        let a = AccountRecord(type: .email, email: "a@example.com", password: "PwdAAA", updatedAt: past)
+        var b = AccountRecord(type: .email, email: "b@example.com", password: "PwdBBB", updatedAt: past)
+        let baseline = ExcelCodec.syncBaseline(records: [a, b], familyGroups: [], format: .csv)
+
+        // Computer edits A's password in the file.
+        let fileText = csvText([a, b]).replacingOccurrences(of: "PwdAAA", with: "PwdAAA-PC")
+        // Phone edits B's note meanwhile.
+        b.notes = "phone note"
+        b.updatedAt = Date()
+
+        let outcome = FileSyncEngine.reconcile(
+            localRecords: [a, b], localGroups: [],
+            deletedRecordTombstones: [], deletedGroupTombstones: [],
+            file: try importCSV(fileText), baseline: baseline,
+            fileModifiedAt: past.addingTimeInterval(60)
+        )
+        XCTAssertEqual(outcome.records.first { $0.id == a.id }?.password, "PwdAAA-PC")
+        XCTAssertEqual(outcome.records.first { $0.id == b.id }?.notes, "phone note")
+        XCTAssertEqual(outcome.updatedFromFile, 1)
+        XCTAssertEqual(outcome.records.count, 2)
+    }
+
+    func testFileSyncAppliesComputerDeletionAndNewRow() throws {
+        let past = Date(timeIntervalSince1970: 1_700_000_000)
+        let a = AccountRecord(type: .email, email: "keep@example.com", password: "P1", updatedAt: past)
+        let b = AccountRecord(type: .email, email: "gone@example.com", password: "P2", updatedAt: past)
+        let baseline = ExcelCodec.syncBaseline(records: [a, b], familyGroups: [], format: .csv)
+
+        var lines = csvText([a, b]).components(separatedBy: "\r\n")
+        lines.removeAll { $0.contains("gone@example.com") }
+        lines.append("邮箱,typed.on.pc@example.com,NewPwd")
+        let outcome = FileSyncEngine.reconcile(
+            localRecords: [a, b], localGroups: [],
+            deletedRecordTombstones: [], deletedGroupTombstones: [],
+            file: try importCSV(lines.joined(separator: "\r\n")), baseline: baseline,
+            fileModifiedAt: past.addingTimeInterval(60)
+        )
+        XCTAssertNil(outcome.records.first { $0.email == "gone@example.com" })
+        XCTAssertEqual(outcome.deletedRecordIDs, [b.id])
+        XCTAssertNotNil(outcome.records.first { $0.email == "typed.on.pc@example.com" })
+        XCTAssertEqual(outcome.addedFromFile, 1)
+    }
+
+    func testFileSyncOldFormatFileNeverMassDeletes() throws {
+        let past = Date(timeIntervalSince1970: 1_700_000_000)
+        let recs = (0..<4).map { AccountRecord(type: .email, email: "u\($0)@example.com", password: "p\($0)", updatedAt: past) }
+        let baseline = ExcelCodec.syncBaseline(records: recs, familyGroups: [], format: .csv)
+        // A file written by the old app version: no ID column and only one row left.
+        let oldFile = "类型,账号邮箱,密码\r\n邮箱,u0@example.com,p0"
+        let outcome = FileSyncEngine.reconcile(
+            localRecords: recs, localGroups: [],
+            deletedRecordTombstones: [], deletedGroupTombstones: [],
+            file: try importCSV(oldFile), baseline: baseline,
+            fileModifiedAt: past
+        )
+        XCTAssertEqual(outcome.records.count, 4)
+        XCTAssertTrue(outcome.deletedRecordIDs.isEmpty)
+    }
+
+    func testFileSyncFamilyEditKeepsPhoneOnlyFields() {
+        let past = Date(timeIntervalSince1970: 1_700_000_000)
+        let member = FamilyMember(email: "kid@example.com", expiry: "1207", password: "kidPwd")
+        let group = FamilyGroup(
+            name: "5x测试",
+            subscriberEmail: "kid@example.com",
+            appleID: FamilyAppleID(email: "apple@example.com", password: "ap"),
+            masterAccount: FamilyMasterAccount(email: "master@example.com", password: "mp", recoveryEmail: "rescue@example.com", expiry: "1213"),
+            members: [member],
+            pinned: true,
+            updatedAt: past
+        )
+        let baseline = ExcelCodec.syncBaseline(records: [], familyGroups: [group], format: .xlsx)
+
+        var rows = [ExcelCodec.familyHeaders] + ExcelCodec.familyBlockRows(group, index: 0)
+        rows[3][2] = "0115" // computer renews member #1
+        let file = ExcelCodec.interpretSheetRows(rows)
+        XCTAssertTrue(file.hasFamilySheet)
+        XCTAssertTrue(file.fileIDs.contains(group.id))
+
+        let outcome = FileSyncEngine.reconcile(
+            localRecords: [], localGroups: [group],
+            deletedRecordTombstones: [], deletedGroupTombstones: [],
+            file: file, baseline: baseline,
+            fileModifiedAt: past.addingTimeInterval(60)
+        )
+        let merged = outcome.familyGroups.first { $0.id == group.id }
+        XCTAssertEqual(merged?.members.first?.expiry, "0115")
+        XCTAssertEqual(merged?.members.first?.id, member.id)
+        XCTAssertEqual(merged?.members.first?.password, "kidPwd")
+        XCTAssertEqual(merged?.masterAccount.recoveryEmail, "rescue@example.com")
+        XCTAssertEqual(merged?.pinned, true)
+        XCTAssertEqual(merged?.subscriberEmail, "kid@example.com")
+        XCTAssertEqual(outcome.familyGroups.count, 1)
+    }
+
+    func testUnchangedFileIsANoOp() throws {
+        let past = Date(timeIntervalSince1970: 1_700_000_000)
+        let a = AccountRecord(type: .appleID, email: "id@example.com", password: "x", securityQuestions: [SecurityQuestion(label: "朋友", answer: "Al")], birthday: "1990/6/2", region: "土耳其", updatedAt: past)
+        let group = FamilyGroup(name: "Pro组", appleID: FamilyAppleID(email: "a2@example.com"), masterAccount: FamilyMasterAccount(email: "m2@example.com", expiry: "1213"), updatedAt: past)
+        let data = ExcelCodec.exportXLSX(records: [a], familyGroups: [group])
+        let file = try ExcelCodec.importXLSX(data: data)
+        let baseline = ExcelCodec.syncBaseline(records: [a], familyGroups: [group], format: .xlsx)
+        let outcome = FileSyncEngine.reconcile(
+            localRecords: [a], localGroups: [group],
+            deletedRecordTombstones: [], deletedGroupTombstones: [],
+            file: file, baseline: baseline, fileModifiedAt: Date()
+        )
+        XCTAssertFalse(outcome.changedLocalData)
+        XCTAssertEqual(outcome.conflicts, 0)
+    }
+
+    func testTapToRenewStacksMonths() {
+        let ref = Date(timeIntervalSince1970: 1_796_000_000) // 2026-11-30
+        let once = ExpiryDateHelper.renewFromToday("2027/03/09", addingMonths: 1, referenceDate: ref)
+        let twice = ExpiryDateHelper.renewFromToday(once, addingMonths: 1, referenceDate: ref)
+        XCTAssertEqual(once, "2027/04/09")
+        XCTAssertEqual(twice, "2027/05/09")
+        // 未设日期：从今天起算
+        let fromEmpty = ExpiryDateHelper.renewFromToday("", addingMonths: 1, referenceDate: ref)
+        XCTAssertFalse(fromEmpty.isEmpty)
+    }
 }

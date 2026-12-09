@@ -3,19 +3,18 @@ import UIKit
 import UniformTypeIdentifiers
 
 enum ClipboardHelper {
-    static func copy(_ text: String, clearAfterSeconds: Int) {
+    static func copy(_ text: String, clearAfterSeconds: Int, localOnly: Bool = false) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
+        var options: [UIPasteboard.OptionsKey: Any] = [:]
         if clearAfterSeconds > 0 {
-            let expiry = Date().addingTimeInterval(TimeInterval(clearAfterSeconds))
-            UIPasteboard.general.setItems(
-                [[UTType.plainText.identifier: trimmed]],
-                options: [.expirationDate: expiry]
-            )
-        } else {
-            UIPasteboard.general.string = trimmed
+            options[.expirationDate] = Date().addingTimeInterval(TimeInterval(clearAfterSeconds))
         }
+        if localOnly {
+            options[.localOnly] = true
+        }
+        UIPasteboard.general.setItems([[UTType.plainText.identifier: trimmed]], options: options)
 
         let generator = UIImpactFeedbackGenerator(style: .light)
         generator.impactOccurred()

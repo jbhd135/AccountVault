@@ -4,14 +4,13 @@ enum MainTab: Int, Hashable {
     case vault = 0
     case family = 1
     case reminder = 2
-    case smartImport = 3
-    case sync = 4
+    case sync = 3
 }
 
 struct MainTabView: View {
     @EnvironmentObject private var store: VaultStore
     @State private var selectedTab: MainTab = .vault
-    @State private var preferredImportMode: ImportTabMode = .standard
+    @State private var importSheetMode: ImportTabMode?
     @State private var focusedFamilyGroupID: UUID?
     @State private var focusedFamilyEmail: String?
     @State private var focusedVaultEmail: String?
@@ -27,12 +26,11 @@ struct MainTabView: View {
                         selectedTab = .family
                     },
                     onJumpToImport: {
-                        preferredImportMode = .standard
-                        selectedTab = .smartImport
+                        importSheetMode = .standard
                     }
                 )
                 .tabItem {
-                    Label("账号库", systemImage: "tray.full.fill")
+                    Label("账号库", systemImage: "person.crop.rectangle.stack.fill")
                 }
                 .tag(MainTab.vault)
 
@@ -44,8 +42,7 @@ struct MainTabView: View {
                         selectedTab = .vault
                     },
                     onJumpToFamilyImport: {
-                        preferredImportMode = .family
-                        selectedTab = .smartImport
+                        importSheetMode = .family
                     }
                 )
                 .tabItem {
@@ -71,28 +68,38 @@ struct MainTabView: View {
                 .badge(store.reminderActionCount)
                 .tag(MainTab.reminder)
 
-                SmartImportView(
-                    importMode: $preferredImportMode,
-                    onImportedAccounts: { selectedTab = .vault },
-                    onImportedFamilies: { selectedTab = .family }
-                )
-                .tabItem {
-                    Label("导入", systemImage: "square.and.arrow.down.fill")
-                }
-                .tag(MainTab.smartImport)
-
                 SyncSettingsView()
-                .tabItem {
-                    Label("云端", systemImage: store.cloudSession != nil ? "checkmark.icloud.fill" : "icloud.fill")
-                }
-                .tag(MainTab.sync)
+                    .tabItem {
+                        Label("设置", systemImage: store.cloudSession != nil ? "checkmark.icloud.fill" : "gearshape.fill")
+                    }
+                    .tag(MainTab.sync)
             }
 
             if let toast = store.toastMessage {
-                ToastBannerView(message: toast)
-                    .padding(.bottom, 64)
-                    .allowsHitTesting(false)
+                ToastBannerView(
+                    message: toast,
+                    actionTitle: store.toastAction?.title,
+                    onAction: { store.performToastAction() }
+                )
+                .padding(.bottom, 62)
+                .allowsHitTesting(store.toastAction != nil)
+                .zIndex(10)
             }
+        }
+        .sheet(item: $importSheetMode) { mode in
+            ImportSheetHost(
+                initialMode: mode,
+                onImportedAccounts: {
+                    importSheetMode = nil
+                    selectedTab = .vault
+                },
+                onImportedFamilies: {
+                    importSheetMode = nil
+                    selectedTab = .family
+                },
+                onClose: { importSheetMode = nil }
+            )
+            .environmentObject(store)
         }
         .task {
             store.performStartupMaintenance()
@@ -102,5 +109,30 @@ struct MainTabView: View {
                 }
             }
         }
+    }
+}
+
+/// 以弹出页承载「智能导入」，并持有自己的导入模式状态
+private struct ImportSheetHost: View {
+    @State private var mode: ImportTabMode
+    let onImportedAccounts: () -> Void
+    let onImportedFamilies: () -> Void
+    let onClose: () -> Void
+
+    init(initialMode: ImportTabMode, onImportedAccounts: @escaping () -> Void, onImportedFamilies: @escaping () -> Void, onClose: @escaping () -> Void) {
+        _mode = State(initialValue: initialMode)
+        self.onImportedAccounts = onImportedAccounts
+        self.onImportedFamilies = onImportedFamilies
+        self.onClose = onClose
+    }
+
+    var body: some View {
+        SmartImportView(
+            importMode: $mode,
+            onImportedAccounts: onImportedAccounts,
+            onImportedFamilies: onImportedFamilies,
+            onClose: onClose
+        )
+        .presentationDragIndicator(.visible)
     }
 }
