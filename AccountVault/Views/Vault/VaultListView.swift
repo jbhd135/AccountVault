@@ -512,6 +512,9 @@ struct VaultListView: View {
             },
             onRenewEmail: {
                 store.renewEmailAccount(id: record.id, months: 1)
+            },
+            onToggleSale: {
+                store.toggleSaleStatus(accountID: record.id)
             }
         )
         .contextMenu { accountContextMenu(for: record) }
@@ -763,6 +766,7 @@ private struct AccountCardView: View {
     let onClearCooldown72h: () -> Void
     let onAdjustCooldown72h: (Int) -> Void
     let onRenewEmail: () -> Void
+    var onToggleSale: (() -> Void)? = nil
 
     private func masked(_ s: String) -> String {
         guard !s.isEmpty else { return "—" }
@@ -801,7 +805,7 @@ private struct AccountCardView: View {
                         }
 
                         if record.type == .email {
-                            EmailSalePills(sale: record.saleStatus, method: record.subscriptionMethod, tier: record.membershipTier)
+                            EmailSalePills(sale: record.saleStatus, method: record.subscriptionMethod, tier: record.membershipTier, onToggleSale: onToggleSale)
                         }
                     }
                 }
@@ -869,7 +873,7 @@ private struct AccountCardView: View {
                             .font(.system(.caption, design: .monospaced))
                             .foregroundStyle(.secondary)
                     } else if record.type == .email && !record.subscriptionExpiry.isEmpty {
-                        ExpiryBadgeView(raw: record.subscriptionExpiry)
+                        RenewableExpiryBadge(raw: record.subscriptionExpiry, onRenew: onRenewEmail)
                     }
                 }
 

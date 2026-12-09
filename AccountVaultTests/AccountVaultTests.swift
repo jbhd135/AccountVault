@@ -971,4 +971,15 @@ final class AccountVaultTests: XCTestCase {
         XCTAssertFalse(outcome.changedLocalData)
         XCTAssertEqual(outcome.conflicts, 0)
     }
+
+    func testTapToRenewStacksMonths() {
+        let ref = Date(timeIntervalSince1970: 1_796_000_000) // 2026-11-30
+        let once = ExpiryDateHelper.renewFromToday("2027/03/09", addingMonths: 1, referenceDate: ref)
+        let twice = ExpiryDateHelper.renewFromToday(once, addingMonths: 1, referenceDate: ref)
+        XCTAssertEqual(once, "2027/04/09")
+        XCTAssertEqual(twice, "2027/05/09")
+        // 未设日期：从今天起算
+        let fromEmpty = ExpiryDateHelper.renewFromToday("", addingMonths: 1, referenceDate: ref)
+        XCTAssertFalse(fromEmpty.isEmpty)
+    }
 }

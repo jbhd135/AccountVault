@@ -113,6 +113,31 @@ struct ExpiryBadgeView: View {
     }
 }
 
+/// 可点按的到期日期标签：每点一下顺延 1 个月（未设 / 已过期则从今天起算），可在提示条中撤销
+struct RenewableExpiryBadge: View {
+    let raw: String
+    let onRenew: () -> Void
+    @State private var taps = 0
+
+    var body: some View {
+        Button {
+            taps += 1
+            onRenew()
+        } label: {
+            HStack(spacing: 3) {
+                ExpiryBadgeView(raw: raw)
+                Image(systemName: "plus.circle.fill")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Color.accentColor.opacity(0.75))
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PressableStyle())
+        .sensoryFeedback(.increase, trigger: taps)
+        .accessibilityHint("点按续期 1 个月")
+    }
+}
+
 struct CopyableTextFieldRow: View {
     let placeholder: String
     @Binding var text: String

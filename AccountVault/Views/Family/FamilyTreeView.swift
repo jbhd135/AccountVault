@@ -170,6 +170,7 @@ struct FamilyTreeView: View {
                 emptyText: "未填写会员主号",
                 password: group.masterAccount.password,
                 expiry: group.masterAccount.expiry,
+                onRenewExpiry: group.masterAccount.email.isEmpty ? nil : { store.renewFamilyMaster(groupID: group.id, months: 1) },
                 singleApp: group.resolvedSubscribedApp,
                 isSubscriberRow: group.isMasterSubscriber,
                 totpSecret: group.masterAccount.totpSecret,
@@ -192,6 +193,7 @@ struct FamilyTreeView: View {
                     emptyText: "",
                     password: m.password,
                     expiry: m.expiry,
+                    onRenewExpiry: { store.renewFamilyMember(groupID: group.id, memberIndex: idx, months: 1) },
                     singleApp: group.resolvedSubscribedApp,
                     isSubscriberRow: group.isMemberSubscriber(at: idx),
                     totpSecret: "",
@@ -212,6 +214,7 @@ struct FamilyTreeView: View {
         emptyText: String,
         password: String,
         expiry: String?,
+        onRenewExpiry: (() -> Void)? = nil,
         extraBadge: String? = nil,
         singleApp: SubscribedApp? = nil,
         isSubscriberRow: Bool = false,
@@ -244,7 +247,9 @@ struct FamilyTreeView: View {
                 }
                 .buttonStyle(.plain)
 
-                if let expiry, !expiry.isEmpty {
+                if let expiry, let onRenewExpiry {
+                    RenewableExpiryBadge(raw: expiry, onRenew: onRenewExpiry)
+                } else if let expiry, !expiry.isEmpty {
                     ExpiryBadgeView(raw: expiry)
                 }
 
@@ -514,7 +519,9 @@ struct FamilyTreeView: View {
                 if group.isMasterSubscriber {
                     FamilySubscriberIconView(app: group.resolvedSubscribedApp, size: 19)
                 }
-                ExpiryBadgeView(raw: master.expiry)
+                RenewableExpiryBadge(raw: master.expiry) {
+                    store.renewFamilyMaster(groupID: group.id, months: 1)
+                }
                 Spacer(minLength: 4)
                 if isUrgent {
                     pillButton("+1月", tint: .orange) {
@@ -632,7 +639,9 @@ struct FamilyTreeView: View {
                     FamilySubscriberIconView(app: group.resolvedSubscribedApp, size: 19)
                 }
 
-                ExpiryBadgeView(raw: member.expiry)
+                RenewableExpiryBadge(raw: member.expiry) {
+                    store.renewFamilyMember(groupID: group.id, memberIndex: idx, months: 1)
+                }
 
                 Menu {
                     Button {

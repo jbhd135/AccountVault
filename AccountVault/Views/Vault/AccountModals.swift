@@ -152,7 +152,9 @@ struct AccountDetailSheet: View {
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
                                     Spacer()
-                                    EmailSalePills(sale: r.saleStatus, method: r.subscriptionMethod, tier: r.membershipTier)
+                                    EmailSalePills(sale: r.saleStatus, method: r.subscriptionMethod, tier: r.membershipTier) {
+                                        store.toggleSaleStatus(accountID: r.id)
+                                    }
                                 }
 
                                 Divider()
@@ -162,13 +164,9 @@ struct AccountDetailSheet: View {
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
                                     Spacer()
-                                    ExpiryBadgeView(raw: r.subscriptionExpiry)
-                                    Button("+1月") {
+                                    RenewableExpiryBadge(raw: r.subscriptionExpiry) {
                                         store.renewEmailAccount(id: r.id, months: 1)
                                     }
-                                    .font(.caption2.weight(.semibold))
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.mini)
                                 }
 
                                 let subs = store.appSubscriptions(forEmail: r.email)

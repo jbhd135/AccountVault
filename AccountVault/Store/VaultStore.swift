@@ -65,6 +65,8 @@ final class VaultStore: ObservableObject {
     private var fileSyncPendingRerun = false
     private var backgroundedAt: Date?
     private var isAuthenticating = false
+    /// 连点续期时记住第一次点之前的日期，撤销可一次退回
+    private var renewBurst: (key: String, original: String, at: Date)?
 
     // 邮箱索引缓存：数据变化时自动失效，避免列表渲染时反复线性扫描
     private var recordEmailIndexCache: [String: AccountRecord]?
@@ -967,12 +969,50 @@ final class VaultStore: ObservableObject {
     func renewEmailAccount(id: UUID, months: Int = 1) {
         guard let idx = records.firstIndex(where: { $0.id == id }), records[idx].type == .email else { return }
         let now = Date()
+        let original = burstOriginal(key: "email:\(id.uuidString)", current: records[idx].subscriptionExpiry)
         let next = ExpiryDateHelper.renewFromToday(records[idx].subscriptionExpiry, addingMonths: months, referenceDate: now)
         records[idx].subscriptionExpiry = next
         records[idx].updatedAt = now
         propagateEmailExpiryToFamilies(email: records[idx].email, expiry: next, now: now)
         persist()
-        showToast("已续期 +\(months) 月，到期 \(next)")
+        showToast("到期 \(next)", action: ToastAction(title: "撤销") { [weak self] in
+            guard let self, let i = self.records.firstIndex(where: { $0.id == id }) else { return }
+            let t = Date()
+            self.records[i].subscriptionExpiry = original
+            self.records[i].updatedAt = t
+            self.propagateEmailExpiryToFamilies(email: self.records[i].email, expiry: original, now: t)
+            self.renewBurst = nil
+            self.persist()
+            self.showToast(original.isEmpty ? "已撤销，恢复为未设日期" : "已撤销，恢复为 \(original)")
+        })
+    }
+
+    /// 点一下「未售 / 已售」标签即切换
+    func toggleSaleStatus(accountID: UUID) {
+        guard let idx = records.firstIndex(where: { $0.id == accountID }), records[idx].type == .email else { return }
+        let old = records[idx].saleStatus
+        let new: EmailSaleStatus = old == .sold ? .unsold : .sold
+        records[idx].saleStatus = new
+        records[idx].updatedAt = Date()
+        persist()
+        showToast("已标记为「\(new.rawValue)」", action: ToastAction(title: "撤销") { [weak self] in
+            guard let self, let i = self.records.firstIndex(where: { $0.id == accountID }) else { return }
+            self.records[i].saleStatus = old
+            self.records[i].updatedAt = Date()
+            self.persist()
+            self.showToast("已恢复为「\(old.rawValue)」")
+        })
+    }
+
+    /// 同一个日期 5 秒内连续点按视为一次连续续期：撤销时回到第一次点之前
+    private func burstOriginal(key: String, current: String) -> String {
+        let now = Date()
+        if let b = renewBurst, b.key == key, now.timeIntervalSince(b.at) < 5 {
+            renewBurst = (key, b.original, now)
+            return b.original
+        }
+        renewBurst = (key, current, now)
+        return current
     }
 
     func importAccounts(_ incoming: [AccountRecord], strategy: DuplicateImportStrategy) -> (added: Int, updated: Int, skipped: Int) {
@@ -1284,34 +1324,65 @@ final class VaultStore: ObservableObject {
         guard let gIdx = familyGroups.firstIndex(where: { $0.id == groupID }),
               familyGroups[gIdx].members.indices.contains(memberIndex) else { return }
         let now = Date()
+        let memberID = familyGroups[gIdx].members[memberIndex].id
+        let original = burstOriginal(key: "member:\(memberID.uuidString)", current: familyGroups[gIdx].members[memberIndex].expiry)
         let next = ExpiryDateHelper.renewFromToday(familyGroups[gIdx].members[memberIndex].expiry, addingMonths: months, referenceDate: now)
         familyGroups[gIdx].members[memberIndex].expiry = next
         familyGroups[gIdx].updatedAt = now
         setVaultEmailExpiry(email: familyGroups[gIdx].members[memberIndex].email, expiry: next, now: now)
         persist()
-        showToast("子账号 #\(memberIndex + 1) 已续期至 \(next)")
+        showToast("子账号 #\(memberIndex + 1) 到期 \(next)", action: ToastAction(title: "撤销") { [weak self] in
+            guard let self,
+                  let g = self.familyGroups.firstIndex(where: { $0.id == groupID }),
+                  let m = self.familyGroups[g].members.firstIndex(where: { $0.id == memberID }) else { return }
+            let t = Date()
+            self.familyGroups[g].members[m].expiry = original
+            self.familyGroups[g].updatedAt = t
+            self.setVaultEmailExpiry(email: self.familyGroups[g].members[m].email, expiry: original, now: t)
+            self.renewBurst = nil
+            self.persist()
+            self.showToast(original.isEmpty ? "已撤销，恢复为未设日期" : "已撤销，恢复为 \(original)")
+        })
     }
 
     func renewFamilyMaster(groupID: UUID, months: Int = 1) {
         guard let gIdx = familyGroups.firstIndex(where: { $0.id == groupID }) else { return }
         let now = Date()
+        let original = burstOriginal(key: "master:\(groupID.uuidString)", current: familyGroups[gIdx].masterAccount.expiry)
         let next = ExpiryDateHelper.renewFromToday(familyGroups[gIdx].masterAccount.expiry, addingMonths: months, referenceDate: now)
         familyGroups[gIdx].masterAccount.expiry = next
         familyGroups[gIdx].updatedAt = now
         setVaultEmailExpiry(email: familyGroups[gIdx].masterAccount.email, expiry: next, now: now)
         persist()
-        showToast("母号已续期至 \(next)")
+        showToast("母号到期 \(next)", action: ToastAction(title: "撤销") { [weak self] in
+            guard let self, let g = self.familyGroups.firstIndex(where: { $0.id == groupID }) else { return }
+            let t = Date()
+            self.familyGroups[g].masterAccount.expiry = original
+            self.familyGroups[g].updatedAt = t
+            self.setVaultEmailExpiry(email: self.familyGroups[g].masterAccount.email, expiry: original, now: t)
+            self.renewBurst = nil
+            self.persist()
+            self.showToast(original.isEmpty ? "已撤销，恢复为未设日期" : "已撤销，恢复为 \(original)")
+        })
     }
 
     /// 家庭组订阅续费日顺延（Apple ID / 卡自动续费后确认）
     func renewFamilyGroupSubscription(groupID: UUID, months: Int = 1) {
         guard let gIdx = familyGroups.firstIndex(where: { $0.id == groupID }) else { return }
         let now = Date()
+        let original = burstOriginal(key: "renewal:\(groupID.uuidString)", current: familyGroups[gIdx].renewalDate)
         let next = ExpiryDateHelper.renewFromToday(familyGroups[gIdx].renewalDate, addingMonths: months, referenceDate: now)
         familyGroups[gIdx].renewalDate = next
         familyGroups[gIdx].updatedAt = now
         persist()
-        showToast("下次订阅续费日：\(next)")
+        showToast("下次订阅续费日：\(next)", action: ToastAction(title: "撤销") { [weak self] in
+            guard let self, let g = self.familyGroups.firstIndex(where: { $0.id == groupID }) else { return }
+            self.familyGroups[g].renewalDate = original
+            self.familyGroups[g].updatedAt = Date()
+            self.renewBurst = nil
+            self.persist()
+            self.showToast(original.isEmpty ? "已撤销" : "已撤销，恢复为 \(original)")
+        })
     }
 
     // MARK: - Apple ID 72h Purchase Cooldown Timer
