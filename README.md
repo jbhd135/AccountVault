@@ -48,9 +48,9 @@
      ```
 2. **等待云端自动编译（约 2~3 分钟）**
    - 打开仓库的 **Actions** 页面，自动触发 **Build Unsigned iOS IPA** 工作流（也可以随时点击右侧 **Run workflow** 手动触发）。
-   - 工作流会自动运行单元测试（验证 2FA、多格式解析、7 行家庭组和 `.xlsx` 读写），然后编译打包 `AccountVault-unsigned.ipa`。
+   - 工作流会自动运行单元测试（验证 2FA、多格式解析、7 行家庭组和 `.xlsx` 读写），然后编译打包带版本号的 ipa（如 `AccountVault-v1.5.1-build9-unsigned.ipa`；非 tag 构建会再加提交短哈希）。
 3. **下载并签名安装到 iPhone**
-   - 在运行成功的 Workflow 页面底部 **Artifacts** 下载 `AccountVault-unsigned-ipa`，解压得到 `AccountVault-unsigned.ipa`。
+   - 在运行成功的 Workflow 页面底部 **Artifacts** 下载同名压缩包，解压得到 ipa。
    - 使用你自己的苹果开发者证书通过常用签名工具（如 **轻松签 / ESign、Sideloadly、爱思助手、Feather、Xcode** 等）签名并安装到 iPhone。
 
 ---
