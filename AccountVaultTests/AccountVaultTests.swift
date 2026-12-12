@@ -982,4 +982,120 @@ final class AccountVaultTests: XCTestCase {
         let fromEmpty = ExpiryDateHelper.renewFromToday("", addingMonths: 1, referenceDate: ref)
         XCTAssertFalse(fromEmpty.isEmpty)
     }
+
+    // MARK: - 粘贴识别准确率
+
+    private let secret32 = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
+
+    /// 「邮箱 / 密码 / 2FA」的各种写法都应识别成同一条记录
+    func testEmailPasswordTOTPVariants() {
+        let variants = [
+            "a1@gmail.com\nPa1234ss\n\(secret32)",
+            "a1@gmail.com\n\nPa1234ss\n\n\(secret32)",
+            "a1@gmail.com\r\nPa1234ss\r\njbsw y3dp ehpk 3pxp jbsw y3dp ehpk 3pxp",
+            "邮箱\na1@gmail.com\n密码\nPa1234ss\n2FA\n\(secret32)",
+            "谷歌邮箱：a1@gmail.com\n登录密码：Pa1234ss\n2FA密钥：\(secret32)",
+            "【邮箱】a1@gmail.com【密码】Pa1234ss【2FA】\(secret32)",
+            "账号: a1@gmail.com 密码: Pa1234ss 2fa: \(secret32)",
+            "邮箱 a1@gmail.com 密码 Pa1234ss 密钥 \(secret32)",
+            "a1@gmail.com 密码:Pa1234ss 2FA:\(secret32)",
+            "邮箱：a1@gmail.com|密码：Pa1234ss|2fa：\(secret32)",
+            "a1@gmail.com：Pa1234ss：\(secret32)",
+            "a1@gmail.com:Pa1234ss:\(secret32)",
+            "a1@gmail.com,Pa1234ss,\(secret32)",
+            "a1@gmail.com / Pa1234ss / \(secret32)",
+            "a1@gmail.com--Pa1234ss--\(secret32)",
+            "a1@gmail.com - Pa1234ss - \(secret32)",
+            "a1@gmail.com\tPa1234ss\t\(secret32)",
+            "a1@gmail.com----Pa1234ss \(secret32)",
+            "a1@gmail.com----\(secret32)----Pa1234ss",
+            "1. a1@gmail.com Pa1234ss \(secret32)",
+            "a1@gmail.com\u{00A0}Pa1234ss\u{200B}\u{00A0}\(secret32)",
+            "邮箱 密码 2FA\na1@gmail.com Pa1234ss \(secret32)",
+            "a1@gmail.com Pa1234ss https://2fa.live/tok/\(secret32)",
+            "a1@gmail.com https://2fa.live/tok/\(secret32) Pa1234ss",
+            "a1@gmail.com----Pa1234ss----otpauth://totp/Google:a1%40gmail.com?secret=\(secret32)&issuer=Google"
+        ]
+        for text in variants {
+            let parsed = SmartParser.parseAccounts(from: text)
+            XCTAssertEqual(parsed.count, 1, text)
+            guard let item = parsed.first else { continue }
+            XCTAssertEqual(item.record.type, .email, text)
+            XCTAssertEqual(item.record.email, "a1@gmail.com", text)
+            XCTAssertEqual(item.record.password, "Pa1234ss", text)
+            XCTAssertEqual(item.record.totpSecret, secret32, text)
+            XCTAssertEqual(item.unrecognizedTokens, [], text)
+        }
+    }
+
+    /// 密码里的符号不能被当成分隔符
+    func testPasswordPunctuationSurvives() {
+        for pw in ["Pa;ss1", "Pa|ss1", "Pa:ss1", "Pa,ss1", "Pa/ss1", "Pa-ss1", "Pa.ss.word1", "Pa=ss1", "Pa@ss1!", "#Pa$s1", "id=9x", "QWERTYUIOPASDFGH"] {
+            for text in ["a1@gmail.com \(pw) \(secret32)", "a1@gmail.com----\(pw)----\(secret32)", "a1@gmail.com\n\(pw)\n\(secret32)", "邮箱：a1@gmail.com\n密码：\(pw)\n2FA：\(secret32)"] {
+                let parsed = SmartParser.parseAccounts(from: text)
+                XCTAssertEqual(parsed.count, 1, text)
+                XCTAssertEqual(parsed.first?.record.email, "a1@gmail.com", text)
+                XCTAssertEqual(parsed.first?.record.password, pw, text)
+                XCTAssertEqual(parsed.first?.record.totpSecret, secret32, text)
+            }
+        }
+    }
+
+    func testAppleIDPasswordVariants() {
+        for text in [
+            "Apple ID：a1@gmail.com\n密码：Pa1234ss",
+            "苹果ID：a1@gmail.com 密码：Pa1234ss",
+            "ID:a1@gmail.com\n密码:Pa1234ss",
+            "ID a1@gmail.com 密码 Pa1234ss 地区 美国".replacingOccurrences(of: "ID a1", with: "Apple ID a1"),
+            "美区ID：a1@gmail.com\nID密码：Pa1234ss"
+        ] {
+            let parsed = SmartParser.parseAccounts(from: text)
+            XCTAssertEqual(parsed.count, 1, text)
+            XCTAssertEqual(parsed.first?.record.type, .appleID, text)
+            XCTAssertEqual(parsed.first?.record.email, "a1@gmail.com", text)
+            XCTAssertEqual(parsed.first?.record.password, "Pa1234ss", text)
+        }
+        XCTAssertEqual(SmartParser.parseAccounts(from: "a1@icloud.com\nPa1234ss").first?.record.type, .appleID)
+
+        // Gmail 带地区仍是邮箱，2FA 不能丢
+        let gmail = SmartParser.parseAccounts(from: "a1@gmail.com----Pa1234ss----\(secret32)----美国").first?.record
+        XCTAssertEqual(gmail?.type, .email)
+        XCTAssertEqual(gmail?.totpSecret, secret32)
+
+        // 无标签密保
+        let qa = SmartParser.parseAccounts(from: "a1@gmail.com----Pa1234ss----Aa11----Bb22----Cc33----1990/1/2----美国").first?.record
+        XCTAssertEqual(qa?.password, "Pa1234ss")
+        XCTAssertEqual(qa?.securityQuestions.map(\.answer), ["Aa11", "Bb22", "Cc33"])
+    }
+
+    func testMultiAccountGroupingAndRecovery() {
+        let text = "a1@gmail.com\nPa1\n\(secret32)\na2@gmail.com\nPa2\nhelp@qq.com\n\(secret32)\n\na3@gmail.com\nPa3"
+        let recs = SmartParser.parseAccounts(from: text).map(\.record)
+        XCTAssertEqual(recs.map(\.email), ["a1@gmail.com", "a2@gmail.com", "a3@gmail.com"])
+        XCTAssertEqual(recs.map(\.password), ["Pa1", "Pa2", "Pa3"])
+        XCTAssertEqual(recs.map(\.recoveryEmail), ["", "help@qq.com", ""])
+        XCTAssertEqual(recs.map(\.totpSecret), [secret32, secret32, ""])
+
+        let list = SmartParser.parseAccounts(from: "a1@gmail.com\na2@gmail.com\na3@gmail.com")
+        XCTAssertEqual(list.count, 3)
+        let lines = SmartParser.parseAccounts(from: "a1@gmail.com Pa1\na2@gmail.com Pa2\na3@gmail.com Pa3").map(\.record.password)
+        XCTAssertEqual(lines, ["Pa1", "Pa2", "Pa3"])
+
+        let phone = SmartParser.parseAccounts(from: "+8613800000000----Pa1234ss----Aa1----Bb2----Cc3----19900102").first?.record
+        XCTAssertEqual(phone?.email, "+8613800000000")
+        XCTAssertEqual(phone?.password, "Pa1234ss")
+        XCTAssertEqual(phone?.securityQuestions.count, 3)
+
+        // 6 位动态码不是密钥
+        let code = SmartParser.parseAccounts(from: "a1@gmail.com\n密码：Pa1234ss\n辅助：help@qq.com\n2FA：123456")
+        XCTAssertEqual(code.count, 1)
+        XCTAssertEqual(code.first?.record.recoveryEmail, "help@qq.com")
+        XCTAssertEqual(code.first?.record.totpSecret, "")
+        XCTAssertEqual(code.first?.unrecognizedTokens, ["123456"])
+
+        // 说明文字不当密码，但要显示给用户
+        let note = SmartParser.parseAccounts(from: "a1@gmail.com 客户小王 Pa1234ss").first
+        XCTAssertEqual(note?.record.password, "Pa1234ss")
+        XCTAssertEqual(note?.unrecognizedTokens, ["客户小王"])
+    }
 }

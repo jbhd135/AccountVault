@@ -9,18 +9,29 @@ struct ParsedAccountCandidate: Identifiable {
 }
 
 enum SmartParser {
-    private static let emailStrictPattern = #"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$"#
-    private static let emailExtractPattern = #"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}"#
+    /// 邮箱里不允许连续的 `--`，否则 `a@x.com----Pa.ss` 会把密码吞进域名
+    private static let emailBody = #"[A-Za-z0-9_](?:[A-Za-z0-9._%+]|-(?!-))*@(?:[A-Za-z0-9](?:[A-Za-z0-9]|-(?!-))*\.)+[A-Za-z]{2,}"#
+    private static let emailStrictPattern = "^" + emailBody + "$"
+    private static let emailExtractPattern = emailBody
     private static let datePattern = #"^\d{4}[\/\-\.年]\d{1,2}[\/\-\.月]\d{1,2}日?$"#
-    private static let otpAuthPattern = #"otpauth://[^\s|]+"#
-    private static let twofaLivePattern = #"(?:https?://)?2fa\.live/tok/([A-Za-z2-7]+(?:(?:%20| )[A-Za-z2-7]+)*)?"#
+    private static let compactBirthdayPattern = #"^(?:19[4-9]\d|20[01]\d)(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])$"#
+    private static let otpAuthPattern = #"otpauth://(?:(?!----)[^\s|])+"#
+    private static let twofaLivePattern = #"(?:https?://)?2fa\.live/tok/([A-Za-z2-7]{4}(?:(?:%20|\+| )[A-Za-z2-7]{4})+(?![A-Za-z0-9])|[A-Za-z2-7]+)?"#
+    private static let twofaOtherSitePattern = #"(?:https?://)?[A-Za-z0-9.\-]*(?:2fa|totp|otp)[A-Za-z0-9.\-]*\.[A-Za-z]{2,}/(?:[^\s|]*?[/=?#])?([A-Za-z2-7]{16,64})(?![A-Za-z0-9])"#
     private static let groupedBase32Pattern = #"(?<![A-Za-z0-9@._%+\-])([A-Za-z2-7]{4}(?:[ \-][A-Za-z2-7]{4}){3,15})(?![A-Za-z0-9@._%+\-])"#
 
     // MARK: - Regex Helpers
 
+    /// 每次输入都会重新解析，正则编译一次后复用（NSCache 线程安全）
+    private static let regexCache = NSCache<NSString, NSRegularExpression>()
+
     private static func makeRegex(_ pattern: String, caseInsensitive: Bool = true) -> NSRegularExpression? {
+        let key = "\(caseInsensitive ? "i" : "s")\(pattern)" as NSString
+        if let hit = regexCache.object(forKey: key) { return hit }
         let opts: NSRegularExpression.Options = caseInsensitive ? [.caseInsensitive] : []
-        return try? NSRegularExpression(pattern: pattern, options: opts)
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: opts) else { return nil }
+        regexCache.setObject(regex, forKey: key)
+        return regex
     }
 
     static func matches(_ text: String, pattern: String, caseInsensitive: Bool = true) -> Bool {
@@ -63,7 +74,16 @@ enum SmartParser {
     // MARK: - Preprocessing
 
     static func unwrapLinkArtifacts(_ line: String) -> String {
-        var s = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 微信 / 网页复制常带不可见字符和全角 @
+        var s = line
+            .replacingOccurrences(of: "[\u{200B}-\u{200F}\u{2060}\u{FEFF}]", with: "", options: .regularExpression)
+            .replacingOccurrences(of: "[\u{00A0}\u{3000}\u{2002}-\u{200A}]", with: " ", options: .regularExpression)
+            .replacingOccurrences(of: "＠", with: "@")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // 去掉「1. 」「2、」「(3)」编号
+        s = s.replacingOccurrences(
+            of: #"^(?:[(（]?\d{1,3}(?:[、)）]|[.．]\s)|[①-⑳])\s*(?=\S)"#, with: "", options: .regularExpression)
 
         // Unwrap markdown link: [display](mailto:...) or [display](https://...)
         if let inner = firstMatch(s, pattern: #"^\[([^\]]+)\]\((?:mailto:|https?://)[^)]+\)$"#, group: 1) {
@@ -85,6 +105,58 @@ enum SmartParser {
         return s
     }
 
+    // MARK: - Field Labels
+
+    private enum FieldKind: CaseIterable {
+        case recovery, password, totp, email, birthday, region, notes, question
+    }
+
+    /// 标签写法（不含冒号）。匹配时忽略大小写，且必须整词匹配。
+    private static let labelPatterns: [(kind: FieldKind, pattern: String)] = [
+        (.recovery, #"(?:辅助|恢复|备用|安全|备份|救援)(?:邮箱|邮件)(?:地址)?|辅助|辅邮|recovery(?:\s*e?-?mail)?|backup(?:\s*e?-?mail)?"#),
+        (.password, #"(?:登录|登陆|邮箱|账号|帐号|账户|谷歌|苹果|google|gmail|apple\s*id|苹果\s*id|id)?\s*(?:密码|口令)|password|passwd|pass|pwd|pw"#),
+        (.totp, #"(?:谷歌)?身份验证(?:码|器)?(?:获取地址|密钥|秘钥)?|验证码获取地址|(?:2fa|totp|otp|mfa|谷歌|google|两步|二步|二次|双重)\s*(?:验证码|验证器|验证|认证|密钥|秘钥|码|secret|key|code)|2fa|totp|otp|mfa|二步|密钥|秘钥|验证码|验证|secret(?:\s*key)?|key"#),
+        (.email, #"(?:(?:谷歌|google|gmail|苹果|apple|登录|登陆|主|会员)\s*)?(?:邮箱账号|邮箱地址|邮箱|账号|帐号|账户|帐户|用户名)|(?:apple|苹果|[美日港台国英土尼印加澳韩德法]区)\s*id(?:\s*(?:账号|帐号))?|id(?:\s*(?:账号|帐号))?|gmail|e-?mail|mail|account|username|user"#),
+        (.birthday, #"出生日期|出生年月|出生|生日|dob|birthday|birth"#),
+        (.region, #"国家\s*/\s*地区|国家地区|地区|国家|区|region|country"#),
+        (.notes, #"备注|说明|notes?|remark"#),
+        (.question, #"朋友|工作|父母|(?:密保|安全)?问题\d?|密保(?:答案)?\d?|q[1-3]|学校|宠物|城市|书籍|梦想|车|老师|人物"#)
+    ]
+
+    private static let anyLabel = "(?:" + labelPatterns.map { "(?:\($0.pattern))" }.joined(separator: "|") + ")"
+    /// 不带冒号也能认的标签（后面必须有空白），只收不可能是密码的写法。
+    private static let bareLabel = #"(?:谷歌邮箱|邮箱|账号|帐号|账户|辅助邮箱|恢复邮箱|备用邮箱|登录密码|邮箱密码|密码|2fa密钥|2fa|totp|密钥|秘钥|apple\s*id|苹果\s*id|生日|出生日期|地区|国家|备注)"#
+    private static let labelBoundary = #"(^|[\s|｜;；,，、/—–【\[]|--)"#
+
+    private static func labelKind(_ label: String) -> FieldKind? {
+        let l = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        return labelPatterns.first { matches(l, pattern: "^(?:\($0.pattern))$") }?.kind
+    }
+
+    private static let fieldMark = "\u{1F}" // 标签字段的起点
+    private static let lineMark = "\u{1E}"  // 同一账号内的换行
+
+    /// 把「密码: x」「【密码】x」「密码 x」统一成「␟密码：x」，后续只需处理一种写法。
+    private static func normalizeLabels(_ line: String) -> String {
+        var s = replacingMatches(in: line, pattern: #"[【\[]\s*("# + anyLabel + #")\s*[】\]]\s*[:：=]?\s*"#) { m, src in
+            guard let r = Range(m.range(at: 1), in: src) else { return "" }
+            return " \(fieldMark)\(src[r])："
+        }
+        s = replacingMatches(in: s, pattern: labelBoundary + "(" + anyLabel + #")(?:\s*[（(][^）)]*[）)])?\s*[:：=]\s*"#) { m, src in
+            guard let whole = Range(m.range, in: src), let b = Range(m.range(at: 1), in: src), let r = Range(m.range(at: 2), in: src) else { return "" }
+            // `id=9x`、`pw=1` 更可能是密码本身；英文短标签只认冒号
+            if src[whole].contains("="), src[r].count < 4, !containsCJK(String(src[r])) { return String(src[whole]) }
+            return "\(src[b])\(fieldMark)\(src[r])："
+        }
+        s = replacingMatches(in: s, pattern: labelBoundary + "(" + bareLabel + #")(?:\s+|$)"#) { m, src in
+            guard let b = Range(m.range(at: 1), in: src), let r = Range(m.range(at: 2), in: src) else { return "" }
+            return "\(src[b])\(fieldMark)\(src[r])："
+        }
+        return s
+    }
+
+    // MARK: - Token Classification
+
     static func isLikelyBase32Token(_ token: String, hasPasswordAlready: Bool) -> Bool {
         let t = token.trimmingCharacters(in: .whitespacesAndNewlines)
         let compact = t.replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "-", with: "")
@@ -103,6 +175,73 @@ enum SmartParser {
         return false
     }
 
+    private enum Delimiter {
+        case dashes, pipe, tab, emDash, semicolon, colon, comma, slash, hyphen, space
+
+        var label: String {
+            switch self {
+            case .dashes: return "----"
+            case .pipe: return "|"
+            case .tab: return "Tab"
+            case .emDash: return "—"
+            case .semicolon: return ";"
+            case .colon: return ":"
+            case .comma: return ","
+            case .slash: return "/"
+            case .hyphen: return "-"
+            case .space: return "空格"
+            }
+        }
+
+        var core: String {
+            switch self {
+            case .dashes: return "-{2,}"
+            case .pipe: return "[|｜]"
+            case .tab: return #"\t+"#
+            case .emDash: return "[—–]+"
+            case .semicolon: return "[;；]"
+            case .colon: return "[:：]"
+            case .comma: return "[,，、]"
+            case .slash: return "/"
+            case .hyphen: return #"\s-\s"#
+            case .space: return #"\s+"#
+            }
+        }
+
+        var splitPattern: String {
+            switch self {
+            case .tab, .space, .hyphen: return core
+            default: return #"\s*(?:"# + core + #")\s*"#
+            }
+        }
+
+        static let anchored: [Delimiter] = [.dashes, .pipe, .tab, .emDash, .semicolon, .colon, .comma, .slash, .hyphen, .space]
+    }
+
+    /// 以邮箱为锚点判断分隔符：紧跟在邮箱后面（或前面）的那个符号就是分隔符。
+    /// 这样密码里的 `;` `|` `:` 不会被误当成分隔符。
+    private static func detectDelimiter(in line: String, isMultiline: Bool) -> Delimiter {
+        if line.contains("----") || line.contains("---") { return .dashes }
+        let bare = line.replacingOccurrences(of: fieldMark, with: "")
+        if let range = bare.range(of: emailExtractPattern, options: .regularExpression) {
+            let after = String(bare[range.upperBound...])
+            for d in Delimiter.anchored where !after.trimmingCharacters(in: .whitespaces).isEmpty {
+                let lead = d == .space || d == .hyphen || d == .tab ? "^" : #"^\s*"#
+                if matches(after, pattern: lead + "(?:" + d.core + ")") { return d }
+            }
+            let before = String(bare[..<range.lowerBound])
+            for d in Delimiter.anchored where !line.contains(fieldMark) && !before.trimmingCharacters(in: .whitespaces).isEmpty {
+                let tail = d == .space || d == .hyphen || d == .tab ? "$" : #"\s*$"#
+                if matches(before, pattern: "(?:" + d.core + ")" + tail) { return d }
+            }
+            return .space
+        }
+        // 多行格式里，单独成行的密码可能含 `|` `;`，不能拆
+        if line.contains(fieldMark) || isMultiline { return line.contains("\t") ? .tab : .space }
+        for d in [Delimiter.pipe, .tab, .emDash, .semicolon] where matches(line, pattern: d.core) { return d }
+        return .space
+    }
+
     // MARK: - Single & Bulk Account Parsing
 
     static func parseSingleLine(
@@ -110,114 +249,136 @@ enum SmartParser {
         defaultStatus: AccountStatus = .normal,
         defaultTag: String = ""
     ) -> ParsedAccountCandidate? {
-        let cleaned = unwrapLinkArtifacts(rawLine)
-        guard !cleaned.isEmpty else { return nil }
+        parseBlock([rawLine], defaultStatus: defaultStatus, defaultTag: defaultTag)
+    }
 
+    /// 解析属于同一个账号的一行或多行文本。
+    private static func parseBlock(
+        _ rawLines: [String],
+        defaultStatus: AccountStatus,
+        defaultTag: String
+    ) -> ParsedAccountCandidate? {
+        let lines = rawLines.map(unwrapLinkArtifacts).filter { !$0.isEmpty }
+        guard !lines.isEmpty else { return nil }
+
+        // 1. 先保护内容里带分隔符的整体：otpauth 链接、2FA 网址、带空格的密钥
         var placeholders: [String: String] = [:]
-        var pIdx = 0
-
-        // 1. Protect otpauth:// URIs
-        var work = replacingMatches(in: cleaned, pattern: otpAuthPattern) { match, src in
-            guard let r = Range(match.range, in: src) else { return "" }
-            let key = "__OTPURI_\(pIdx)__"
-            pIdx += 1
-            placeholders[key] = String(src[r])
-            return " \(key) "
-        }
-
-        // 2. Protect https://2fa.live/tok/<SECRET>
-        work = replacingMatches(in: work, pattern: twofaLivePattern) { match, src in
-            let key = "__TWOFALIVE_\(pIdx)__"
-            pIdx += 1
-            var extracted = ""
-            if match.numberOfRanges > 1, let gr = Range(match.range(at: 1), in: src) {
-                let rawSec = String(src[gr])
-                extracted = TOTPGenerator.normalizeBase32(rawSec.removingPercentEncoding ?? rawSec)
-            }
-            placeholders[key] = extracted
+        func protect(_ secret: String) -> String {
+            let key = "__SECRET_\(placeholders.count)__"
+            placeholders[key] = TOTPGenerator.normalizeBase32(secret)
             return key
         }
 
-        // 3. Protect 4-char space-grouped Base32 secrets (e.g. "abcd efgh ijkl mnop ...")
+        var uriEmail = ""
+        var work = replacingMatches(in: lines.joined(separator: lineMark), pattern: otpAuthPattern) { match, src in
+            guard let r = Range(match.range, in: src) else { return "" }
+            let uri = String(src[r])
+            let decoded = uri.removingPercentEncoding ?? uri
+            uriEmail = firstMatch(decoded, pattern: emailExtractPattern) ?? uriEmail
+            return protect(firstMatch(uri, pattern: #"[?&]secret=([A-Za-z2-7]+)"#, group: 1) ?? "")
+        }
+        work = replacingMatches(in: work, pattern: twofaLivePattern) { match, src in
+            guard match.numberOfRanges > 1, let gr = Range(match.range(at: 1), in: src) else { return protect("") }
+            let raw = String(src[gr])
+            return protect(raw.removingPercentEncoding ?? raw)
+        }
+        work = replacingMatches(in: work, pattern: twofaOtherSitePattern) { match, src in
+            guard let gr = Range(match.range(at: 1), in: src) else { return "" }
+            return protect(String(src[gr]))
+        }
         work = replacingMatches(in: work, pattern: groupedBase32Pattern) { match, src in
             guard let r = Range(match.range, in: src) else { return "" }
             let found = String(src[r])
-            let compact = found.replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "-", with: "")
-            if compact.count >= 16 {
-                let key = "__TOTPGRP_\(pIdx)__"
-                pIdx += 1
-                placeholders[key] = found
-                return key
+            let groups = found.split(whereSeparator: { $0 == " " || $0 == "-" })
+            // 标准密钥是 4 组或 8 组；多出一组说明前面那个 4 位词其实是密码
+            if groups.count == 5 || groups.count == 9 {
+                return "\(groups[0]) \(protect(groups.dropFirst().joined()))"
             }
-            return found
+            return protect(found)
         }
 
-        // 4. Primary delimiter tokenization
+        // 2. 逐行切成字段
+        enum Token {
+            case labeled(FieldKind, label: String, value: String)
+            case plain(String)
+        }
+        var tokens: [Token] = []
         var delimitersUsed: [String] = []
         func recordDelim(_ d: String) {
             if !delimitersUsed.contains(d) { delimitersUsed.append(d) }
         }
 
-        let initialTokens: [String]
-        if work.contains("----") {
-            recordDelim("----")
-            initialTokens = splitByRegex(work, pattern: #"\s*----+\s*"#)
-        } else if work.contains("---") {
-            recordDelim("---")
-            initialTokens = splitByRegex(work, pattern: #"\s*---+\s*"#)
-        } else if work.contains("|") || work.contains("｜") {
-            recordDelim("|")
-            initialTokens = splitByRegex(work, pattern: #"\s*[|｜]\s*"#)
-        } else if work.contains("\t") {
-            recordDelim("Tab")
-            initialTokens = splitByRegex(work, pattern: #"\t+"#)
-        } else if work.contains("—") || work.contains("–") {
-            recordDelim("—")
-            initialTokens = splitByRegex(work, pattern: #"\s*[—–]+\s*"#)
-        } else if work.contains(";") || work.contains("；") {
-            recordDelim(";")
-            initialTokens = splitByRegex(work, pattern: #"\s*[;；]\s*"#)
-        } else if work.contains(":") && !matches(work, pattern: #"^(?:邮箱|账号|密码|朋友|工作|父母|2fa|生日|地区|谷歌身份验证码)"#) {
-            recordDelim(":")
-            initialTokens = splitByRegex(work, pattern: #"\s*:\s*"#)
-        } else {
-            recordDelim("空格")
-            initialTokens = splitByRegex(work, pattern: #"\s+"#)
-        }
-
-        // 5. Secondary split for mixed delimiters (e.g. "email pass—2fa")
-        var expandedTokens: [String] = []
-        for rawTok in initialTokens {
-            let tok = rawTok.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !tok.isEmpty else { continue }
-
-            if (tok.contains("—") || tok.contains("–")) && !delimitersUsed.contains("—") {
+        /// 「Pass—密钥」「Pass 密钥」这类粘在一起的，右边确实是密钥或邮箱时才拆开
+        func refine(_ tok: String) -> [String] {
+            if tok.contains("—") || tok.contains("–") {
                 recordDelim("—")
-                expandedTokens.append(contentsOf: splitByRegex(tok, pattern: #"\s*[—–]+\s*"#).filter { !$0.isEmpty })
-                continue
+                return splitByRegex(tok, pattern: Delimiter.emDash.splitPattern).filter { !$0.isEmpty }
             }
-
-            if !matches(tok, pattern: #"^(?:邮箱|账号|辅助|恢复)"#),
-               let emailPart = firstMatch(tok, pattern: #"^([A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,})\s+(.+)$"#, group: 1),
-               let restPart = firstMatch(tok, pattern: #"^([A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,})\s+(.+)$"#, group: 2) {
-                recordDelim("空格")
-                expandedTokens.append(emailPart.trimmingCharacters(in: .whitespacesAndNewlines))
-                expandedTokens.append(contentsOf: splitByRegex(restPart, pattern: #"\s+"#).filter { !$0.isEmpty })
-                continue
+            let pattern = #"^(.+?)\s*(?:-{2,}|[|｜:：;；,，/]|\s)\s*(\S+)$"#
+            if !tok.lowercased().hasPrefix("http"),
+               let left = firstMatch(tok, pattern: pattern, group: 1),
+               let right = firstMatch(tok, pattern: pattern, group: 2),
+               placeholders[right] != nil || isLikelyBase32Token(right, hasPasswordAlready: true) || matches(right, pattern: emailStrictPattern) {
+                return refine(left) + [right]
             }
-
-            if matches(tok, pattern: #"__TOTPGRP_\d+__|__OTPURI_\d+__|__TWOFALIVE_\d+__"#)
-                && tok.contains(" ")
-                && !matches(tok, pattern: #"[:：=]"#) {
-                recordDelim("空格")
-                expandedTokens.append(contentsOf: splitByRegex(tok, pattern: #"\s+"#).filter { !$0.isEmpty })
-                continue
-            }
-
-            expandedTokens.append(tok)
+            return [tok]
         }
 
-        // 6. Classify tokens into structured fields
+        for rawLine in work.components(separatedBy: lineMark) {
+            let line = normalizeLabels(rawLine)
+            let delimiter = detectDelimiter(in: line, isMultiline: lines.count > 1)
+            for (i, segment) in line.components(separatedBy: fieldMark).enumerated() {
+                var body = segment
+                var label = ""
+                var kind: FieldKind?
+                if i > 0, let colon = segment.firstIndex(of: "：") {
+                    label = String(segment[..<colon]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    kind = labelKind(label)
+                    body = String(segment[segment.index(after: colon)...])
+                }
+                // 密保答案、备注、地区里允许有空格
+                let keepsSpaces = kind == .question || kind == .notes || kind == .region
+                var parts: [String]
+                if keepsSpaces && delimiter == .space {
+                    parts = [body]
+                } else {
+                    parts = splitByRegex(body, pattern: delimiter.splitPattern)
+                }
+                parts = parts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                if let kind {
+                    let value = parts.isEmpty ? "" : parts.removeFirst()
+                    if (kind == .password || kind == .email || kind == .totp), value.contains(where: { $0 == " " || $0 == "\t" }) {
+                        let sub = splitByRegex(value, pattern: #"\s+"#).filter { !$0.isEmpty }
+                        tokens.append(.labeled(kind, label: label, value: sub.first ?? ""))
+                        parts = Array(sub.dropFirst()) + parts
+                    } else {
+                        tokens.append(.labeled(kind, label: label, value: value))
+                    }
+                }
+                let filled = parts.filter { !$0.isEmpty }
+                if filled.count + (kind == nil ? 0 : 1) > 1 || i > 0 { recordDelim(delimiter.label) }
+                for p in filled {
+                    tokens.append(contentsOf: refine(p).map { Token.plain($0) })
+                }
+            }
+        }
+        if delimitersUsed.isEmpty { recordDelim(lines.count > 1 ? "换行" : Delimiter.space.label) }
+
+        // 3. 标签独占一行时（「密码」换行「xxx」），取下一个字段作为它的值
+        var merged: [Token] = []
+        var idx = 0
+        while idx < tokens.count {
+            if case let .labeled(kind, label, value) = tokens[idx], value.isEmpty,
+               idx + 1 < tokens.count, case let .plain(next) = tokens[idx + 1] {
+                merged.append(.labeled(kind, label: label, value: next))
+                idx += 2
+            } else {
+                merged.append(tokens[idx])
+                idx += 1
+            }
+        }
+
+        // 4. 归类
         var email = ""
         var password = ""
         var recoveryEmail = ""
@@ -227,115 +388,116 @@ enum SmartParser {
         var region = ""
         var notes = ""
         var unrecognized: [String] = []
-        var unlabeledCandidates: [String] = []
+        var plain: [String] = []
+        var labeledAppleID = false
+        var weakAppleHint = false
 
-        for tok in expandedTokens where !tok.isEmpty {
-            if tok.hasPrefix("__OTPURI_"), let uri = placeholders[tok] {
-                if let sec = firstMatch(uri, pattern: #"[?&]secret=([A-Za-z2-7]+)"#, group: 1) {
-                    totpSecret = TOTPGenerator.normalizeBase32(sec)
+        for token in merged {
+            switch token {
+            case let .plain(tok):
+                if let sec = placeholders[tok] {
+                    if totpSecret.isEmpty { totpSecret = sec } else if !sec.isEmpty { unrecognized.append(sec) }
+                } else if let mail = emailToken(tok) {
+                    if email.isEmpty { email = mail }
+                    else if mail.lowercased() == email.lowercased() { continue }
+                    else if recoveryEmail.isEmpty { recoveryEmail = mail }
+                    else { unrecognized.append(mail) }
+                } else {
+                    plain.append(tok)
                 }
-                continue
-            }
-            if tok.hasPrefix("__TWOFALIVE_"), let sec = placeholders[tok] {
-                if !sec.isEmpty { totpSecret = sec }
-                continue
-            }
-            if tok.hasPrefix("__TOTPGRP_"), let rawSec = placeholders[tok] {
-                totpSecret = TOTPGenerator.normalizeBase32(rawSec)
-                continue
-            }
-
-            // Labeled key:value
-            if !matches(tok, pattern: emailStrictPattern),
-               !tok.lowercased().hasPrefix("http://"),
-               !tok.lowercased().hasPrefix("https://"),
-               let key = firstMatch(tok, pattern: #"^([^:：=]{1,36})\s*[:：=]\s*(.*)$"#, group: 1),
-               let rawVal = firstMatch(tok, pattern: #"^([^:：=]{1,36})\s*[:：=]\s*(.*)$"#, group: 2) {
-                let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
-                let kl = k.lowercased()
-                var v = rawVal.trimmingCharacters(in: .whitespacesAndNewlines)
-                if let resolved = placeholders[v] { v = resolved }
-
-                if matches(kl, pattern: #"^(邮箱|账号|帐号|apple\s*id|appleid|id|email|mail|user|username)$"#) {
+            case let .labeled(kind, label, value):
+                let lowered = label.lowercased()
+                if lowered.contains("apple") || lowered.contains("苹果") || lowered.contains("区") && lowered.contains("id") {
+                    labeledAppleID = true
+                } else if lowered.hasPrefix("id") {
+                    weakAppleHint = true
+                }
+                guard !value.isEmpty else { continue }
+                if let sec = placeholders[value] {
+                    if !sec.isEmpty { totpSecret = sec }
+                    continue
+                }
+                switch kind {
+                case .email:
+                    let v = emailToken(value) ?? value
                     if email.isEmpty { email = v }
-                    else if recoveryEmail.isEmpty { recoveryEmail = v }
-                    continue
-                }
-                if matches(kl, pattern: #"^(辅助邮箱|恢复邮箱|备用邮箱|recovery|backup)$"#) {
-                    if !v.isEmpty { recoveryEmail = v }
-                    continue
-                }
-                if matches(kl, pattern: #"^(密码|口令|pass|pwd|password)$"#) {
-                    if !v.isEmpty { password = v }
-                    continue
-                }
-                if matches(kl, pattern: #"^(2fa|totp|密钥|秘钥|验证|验证码|二步|secret|otp|key)$"#)
-                    || matches(kl, pattern: #"谷歌身份验证码|验证码获取地址|2fa"#) {
-                    if !v.isEmpty { totpSecret = TOTPGenerator.normalizeBase32(v) }
-                    continue
-                }
-                if matches(kl, pattern: #"^(生日|出生|出生日期|dob|birthday|birth)$"#) {
-                    if !v.isEmpty { birthday = v }
-                    continue
-                }
-                if matches(kl, pattern: #"^(地区|国家|国家/地区|国家地区|区|region|country)$"#) {
-                    if !v.isEmpty {
-                        region = RegionHelper.match(v)?.name ?? v
-                    }
-                    continue
-                }
-                if matches(kl, pattern: #"^(备注|说明|note|notes|remark)$"#) {
-                    if !v.isEmpty {
-                        notes = notes.isEmpty ? v : "\(notes)；\(v)"
-                    }
-                    continue
-                }
-                if matches(kl, pattern: #"^(朋友|工作|父母|密保|问题|问题1|问题2|问题3|密保1|密保2|密保3|q1|q2|q3|学校|宠物|城市|书籍|梦想|车|老师|人物)$"#) {
-                    if !v.isEmpty {
-                        securityQuestions.append(SecurityQuestion(label: k, answer: v))
-                    }
-                    continue
+                    else if recoveryEmail.isEmpty && v.lowercased() != email.lowercased() { recoveryEmail = v }
+                case .recovery:
+                    recoveryEmail = emailToken(value) ?? value
+                case .password:
+                    password = value
+                case .totp:
+                    let sec = TOTPGenerator.normalizeBase32(value)
+                    // 6 位动态码、网址等不是密钥，别存进 2FA
+                    if sec.count >= 16, !value.lowercased().hasPrefix("http") { totpSecret = sec }
+                    else { unrecognized.append(value) }
+                case .birthday:
+                    birthday = value
+                case .region:
+                    region = RegionHelper.match(value)?.name ?? value
+                case .notes:
+                    notes = notes.isEmpty ? value : "\(notes)；\(value)"
+                case .question:
+                    securityQuestions.append(SecurityQuestion(label: label, answer: value))
                 }
             }
+        }
+        if email.isEmpty { email = uriEmail }
 
-            // Unlabeled token checks
-            if matches(tok, pattern: emailStrictPattern) {
-                if email.isEmpty { email = tok }
-                else if recoveryEmail.isEmpty && tok.lowercased() != email.lowercased() { recoveryEmail = tok }
-                else { unrecognized.append(tok) }
-                continue
+        func isSecret(_ t: String, _ hasPassword: Bool) -> Bool {
+            totpSecret.isEmpty && isLikelyBase32Token(t, hasPasswordAlready: hasPassword)
+        }
+        func isSpecial(_ t: String) -> Bool {
+            matches(t, pattern: datePattern) || RegionHelper.match(t) != nil
+                || t.lowercased().hasPrefix("http") || containsCJK(t)
+                || !t.contains(where: { $0.isLetter || $0.isNumber })
+        }
+
+        // 没有邮箱但开头是手机号：手机号注册的 Apple ID
+        if email.isEmpty, let first = plain.first, plain.count >= 2 || !password.isEmpty,
+           matches(first, pattern: #"^\+?\d{10,15}$"#) {
+            email = plain.removeFirst()
+        }
+
+        // 无标签时：第一个「不像密钥 / 日期 / 地区 / 中文说明」的字段是密码；
+        // 若剩下的全像密钥，靠前的那个是密码。
+        if password.isEmpty {
+            let ordinary = plain.indices.filter { !isSpecial(plain[$0]) }
+            if let i = ordinary.first(where: { !isSecret(plain[$0], false) }) {
+                password = plain.remove(at: i)
+            } else if ordinary.count >= 2 || (ordinary.count == 1 && !totpSecret.isEmpty) {
+                password = plain.remove(at: ordinary[0])
             }
+        }
 
-            if matches(tok, pattern: datePattern), birthday.isEmpty {
-                birthday = tok
-                continue
-            }
-
-            if let rHit = RegionHelper.match(tok), region.isEmpty {
-                region = rHit.name
-                continue
-            }
-
-            if totpSecret.isEmpty && isLikelyBase32Token(tok, hasPasswordAlready: !password.isEmpty) {
+        for tok in plain {
+            if isSecret(tok, true) {
                 totpSecret = TOTPGenerator.normalizeBase32(tok)
-                continue
-            }
-
-            unlabeledCandidates.append(tok)
-        }
-
-        for cand in unlabeledCandidates {
-            if password.isEmpty {
-                password = cand
-            } else if totpSecret.isEmpty && isLikelyBase32Token(cand, hasPasswordAlready: true) {
-                totpSecret = TOTPGenerator.normalizeBase32(cand)
-            } else {
-                unrecognized.append(cand)
+            } else if birthday.isEmpty, matches(tok, pattern: datePattern) || matches(tok, pattern: compactBirthdayPattern) {
+                birthday = tok
+            } else if region.isEmpty, let hit = RegionHelper.match(tok) {
+                region = hit.name
+            } else if tok.contains(where: { $0.isLetter || $0.isNumber }) {
+                unrecognized.append(tok)
             }
         }
 
-        let isAppleID = !securityQuestions.isEmpty || !birthday.isEmpty || !region.isEmpty
+        // 5. 判断类型。2FA 是邮箱账号的特征，所以「Gmail + 2FA + 地区」仍是邮箱
+        let appleDomain = matches(email, pattern: #"@(?:icloud|me|mac)\.com$"#)
+        let isAppleID = labeledAppleID || !securityQuestions.isEmpty
+            || (totpSecret.isEmpty && (weakAppleHint || appleDomain || !birthday.isEmpty || !region.isEmpty))
         let recordType: AccountType = isAppleID ? .appleID : .email
+
+        if isAppleID {
+            // 「ID----密码----答案1----答案2----答案3----生日」：三个无标签字段就是密保答案
+            if securityQuestions.isEmpty, !birthday.isEmpty, unrecognized.count == 3 {
+                securityQuestions = unrecognized.enumerated().map { SecurityQuestion(label: "密保\($0.offset + 1)", answer: $0.element) }
+                unrecognized = []
+            }
+            // Apple ID 不保存这两项，但要让用户看到，不能悄悄丢掉
+            if !recoveryEmail.isEmpty { unrecognized.append(recoveryEmail) }
+            if !totpSecret.isEmpty { unrecognized.append(totpSecret) }
+        }
 
         let cleanTag = defaultTag.trimmingCharacters(in: .whitespacesAndNewlines)
         let record = AccountRecord(
@@ -360,10 +522,21 @@ enum SmartParser {
 
         return ParsedAccountCandidate(
             record: record,
-            rawLine: rawLine,
+            rawLine: rawLines.joined(separator: "\n"),
             detectedDelimiters: delimitersUsed,
             unrecognizedTokens: unrecognized
         )
+    }
+
+    /// 整个字段就是一个邮箱（允许两端有标点，如 `<a@b.com>，`）
+    private static func emailToken(_ tok: String) -> String? {
+        guard let mail = firstMatch(tok, pattern: emailExtractPattern) else { return nil }
+        let rest = tok.replacingOccurrences(of: mail, with: "")
+        return rest.contains(where: { $0.isLetter || $0.isNumber }) ? nil : mail
+    }
+
+    private static func containsCJK(_ s: String) -> Bool {
+        s.unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) }
     }
 
     static func parseAccounts(
@@ -371,28 +544,66 @@ enum SmartParser {
         defaultStatus: AccountStatus = .normal,
         defaultTag: String = ""
     ) -> [ParsedAccountCandidate] {
-        let rawLines = text
-            .components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        guard !rawLines.isEmpty else { return [] }
+        struct Line {
+            let text: String
+            let afterBlank: Bool
+        }
+        var lines: [Line] = []
+        var sawBlank = false
+        for raw in text.components(separatedBy: .newlines) {
+            let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if t.isEmpty { sawBlank = true; continue }
+            // 「邮箱 密码 2FA」这种表头行没有数据
+            let cells = splitByRegex(t, pattern: #"\s*(?:-{2,}|[|｜\t,，;；:：/、—–])\s*|\s+"#).filter { !$0.isEmpty }
+            if cells.count >= 2, cells.allSatisfy({ labelKind($0) != nil }) { continue }
+            lines.append(Line(text: t, afterBlank: sawBlank))
+            sawBlank = false
+        }
+        guard !lines.isEmpty else { return [] }
 
-        // Group multi-line key-value records (including unified copy format!)
-        var blocks: [String] = []
-        for line in rawLines {
-            let isPrimaryEmailLine = matches(line, pattern: #"^(?:邮箱|账号|帐号|apple\s*id|email)\s*[:：=]"#)
-            let hasEmail = matches(line, pattern: emailExtractPattern)
-            let isRecoveryLine = matches(line, pattern: #"^(?:辅助邮箱|恢复邮箱|备用邮箱|recovery)\s*[:：=]"#)
-            let looksLikeKV = matches(line, pattern: #"^(?:密码|口令|pass|pwd|2fa|totp|密钥|谷歌身份验证码|验证码获取地址|朋友|工作|父母|密保|问题\d?|生日|出生|出生日期|地区|国家|国家/地区|国家地区|辅助邮箱|恢复邮箱|备注)"#)
-
-            if !isPrimaryEmailLine && (isRecoveryLine || (!hasEmail && looksLikeKV)) && !blocks.isEmpty {
-                blocks[blocks.count - 1] += "----" + line
-            } else {
-                blocks.append(line)
-            }
+        // 把属于同一账号的多行归到一组：遇到新的主邮箱才开始下一条
+        let accountLabel = #"^(?:"# + labelPatterns.first { $0.kind == .email }!.pattern + #")(?:\s*[（(][^）)]*[）)])?\s*[:：]\s*\S"#
+        let recoveryLabel = #"^(?:"# + labelPatterns.first { $0.kind == .recovery }!.pattern + #")\s*[:：=]?"#
+        func hasEmail(_ s: String) -> Bool { matches(s, pattern: emailExtractPattern) }
+        func isSecretLine(_ s: String) -> Bool {
+            isLikelyBase32Token(s, hasPasswordAlready: true) || matches(s, pattern: #"^(?:otpauth://|(?:https?://)?2fa\.)"#)
         }
 
-        return blocks.compactMap { parseSingleLine($0, defaultStatus: defaultStatus, defaultTag: defaultTag) }
+        var blocks: [[String]] = []
+        var preface: [String] = []
+        for (i, line) in lines.enumerated() {
+            let t = unwrapLinkArtifacts(line.text)
+            let isRecovery = matches(t, pattern: recoveryLabel)
+            var startsAccount = !isRecovery && (hasEmail(t) || matches(t, pattern: accountLabel))
+
+            if startsAccount, let current = blocks.last {
+                if labelKind(current.last ?? "") == .recovery {
+                    startsAccount = false // 「辅助邮箱」换行「xxx@…」
+                } else if emailToken(t) != nil, current.count >= 2, !line.afterBlank {
+                    // 单独一行的邮箱：后面紧跟密钥而本组还没有密钥，或已是最后一行 → 辅助邮箱
+                    let next = i + 1 < lines.count ? lines[i + 1].text : nil
+                    let hasSecret = current.contains(where: isSecretLine)
+                    if next == nil || (!hasSecret && isSecretLine(next!)) { startsAccount = false }
+                }
+            }
+
+            if startsAccount {
+                blocks.append(preface + [line.text])
+                preface = []
+            } else if i + 1 < lines.count, labelKind(t) == .email {
+                preface.append(line.text) // 「邮箱」换行「xxx@…」，归到下一条
+            } else if blocks.isEmpty {
+                preface.append(line.text)
+            } else {
+                blocks[blocks.count - 1].append(line.text)
+            }
+        }
+        if !preface.isEmpty {
+            if blocks.isEmpty { blocks = [preface] }
+            else { blocks[blocks.count - 1].append(contentsOf: preface) }
+        }
+
+        return blocks.compactMap { parseBlock($0, defaultStatus: defaultStatus, defaultTag: defaultTag) }
     }
 
     // MARK: - 7-Row Family Group Smart Paste Parser
@@ -621,11 +832,8 @@ enum SmartParser {
             var noteParts: [String] = []
             if let n = pm?.notes, !n.isEmpty { noteParts.append(n) }
             if !extraNote.isEmpty { noteParts.append(extraNote) }
-            // Preserve leftover non-password comment tokens when line was "email 客户名"
-            if let rec = pm, !rec.email.isEmpty, expiry.isEmpty, noteParts.isEmpty, !rec.password.isEmpty {
-                // Only treat trailing token as password if line explicitly had delimiter or looked password-like;
-                // keep it in password field regardless.
-            }
+            // "email 客户名"：中文说明不是密码，放进备注
+            if let extra = parsed?.unrecognizedTokens, !extra.isEmpty { noteParts.append(extra.joined(separator: " ")) }
 
             let finalNote = noteParts.joined(separator: " · ")
             if !email.isEmpty || !expiry.isEmpty {
