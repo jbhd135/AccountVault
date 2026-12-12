@@ -12,6 +12,8 @@ struct ExcelImportResult {
     /// 表格里是否包含本 App 的结构化账号表 / 家庭组表
     var hasAccountSheet = false
     var hasFamilySheet = false
+    /// 账号表是否带养号 / 优惠资格列（旧版本 App 写出的表格没有）
+    var hasGoogleColumns = false
 }
 
 enum ExcelCodec {
@@ -22,8 +24,16 @@ enum ExcelCodec {
         "类型", "账号邮箱", "密码", "2FA密钥", "辅助邮箱",
         "密保1(朋友)", "密保2(工作)", "密保3(父母)", "出生日期",
         "国家地区", "状态", "置顶", "标签", "备注", "72h开放时间",
-        "订阅App", "剩余金额", "币种", "销售状态", "订阅方式", "会员类型", "订阅到期时间", recordIDHeader
+        "订阅App", "剩余金额", "币种", "销售状态", "订阅方式", "会员类型", "订阅到期时间",
+        nurtureEndHeader, nurtureDeviceHeader, nurtureAppsHeader, offerHeader, recordIDHeader
     ]
+
+    static let nurtureEndHeader = "72h养号结束时间"
+    static let nurtureDeviceHeader = "养号设备"
+    static let nurtureAppsHeader = "养号App(空=跟随订阅)"
+    static let offerHeader = "订阅优惠资格"
+    /// 养号列之前的列数，见 `accountFingerprint(cells:)`
+    private static let legacyAccountColumnCount = 22
 
     static let familyHeaders: [String] = [
         "角色", "账号信息", "到期/续费备注", "到期状态", "72h限购开放", "套餐类型", "账号备注", "家庭组备注",
@@ -61,7 +71,11 @@ enum ExcelCodec {
             isApple ? "" : clean.saleStatus.rawValue,
             isApple ? "" : clean.subscriptionMethod.rawValue,
             isApple ? "" : (clean.membershipTier == .none ? "" : clean.membershipTier.rawValue),
-            isApple ? "" : clean.subscriptionExpiry
+            isApple ? "" : clean.subscriptionExpiry,
+            Cooldown72hHelper.formatStorageDate(clean.nurtureEndAt),
+            clean.nurtureDevice?.rawValue ?? "",
+            SubscribedApp.joined(clean.nurtureApps),
+            clean.offerEligibility == .unset ? "" : clean.offerEligibility.rawValue
         ]
     }
 
@@ -129,7 +143,10 @@ enum ExcelCodec {
     }
 
     static func accountFingerprint(cells: [String]) -> String {
-        hash(cells.map(normalizedCell).joined(separator: "\u{1F}"))
+        var normalized = cells.map(normalizedCell)
+        // 后加的列为空时不计入，保证升级前保存的同步基线仍然有效
+        while normalized.count > legacyAccountColumnCount, normalized.last == "" { normalized.removeLast() }
+        return hash(normalized.joined(separator: "\u{1F}"))
     }
 
     static func accountFingerprint(_ record: AccountRecord) -> String {
@@ -218,7 +235,7 @@ enum ExcelCodec {
 
         let accountSheetXML = buildWorksheetXML(
             rows: accountRows,
-            colWidths: [11, 30, 18, 38, 26, 16, 16, 16, 13, 11, 10, 8, 14, 22, 22, 30, 12, 8, 10, 10, 10, 14, 38],
+            colWidths: [11, 30, 18, 38, 26, 16, 16, 16, 13, 11, 10, 8, 14, 22, 22, 30, 12, 8, 10, 10, 10, 14, 22, 10, 26, 14, 38],
             styleForRow: { rIdx in rIdx == 0 ? 1 : 0 }
         )
 
@@ -300,6 +317,7 @@ enum ExcelCodec {
             combined.fingerprints.merge(part.fingerprints) { _, new in new }
             combined.hasAccountSheet = combined.hasAccountSheet || part.hasAccountSheet
             combined.hasFamilySheet = combined.hasFamilySheet || part.hasFamilySheet
+            combined.hasGoogleColumns = combined.hasGoogleColumns || part.hasGoogleColumns
         }
         return combined
     }
@@ -320,6 +338,7 @@ enum ExcelCodec {
         if trimmedHeader.contains("账号邮箱") && trimmedHeader.contains("密码") {
             var result = parseStructuredAccountRows(header: trimmedHeader, dataRows: Array(nonEmpty.dropFirst()))
             result.hasAccountSheet = true
+            result.hasGoogleColumns = trimmedHeader.contains(offerHeader)
             return result
         }
 
@@ -493,7 +512,11 @@ enum ExcelCodec {
                 subscriptionMethod: EmailSubscriptionMethod(rawValue: col(row, "订阅方式")) ?? .unset,
                 membershipTier: isApple ? .none : EmailMembershipTier.fromString(col(row, "会员类型")),
                 subscriptionExpiry: isApple ? "" : col(row, "订阅到期时间"),
-                subscribedAppEmails: parsedAppsAndEmails.emails
+                subscribedAppEmails: parsedAppsAndEmails.emails,
+                nurtureEndAt: Cooldown72hHelper.parseStorageDate(col(row, nurtureEndHeader)),
+                nurtureDevice: NurtureDevice.fromString(col(row, nurtureDeviceHeader)),
+                nurtureApps: SubscribedApp.parseList(col(row, nurtureAppsHeader)),
+                offerEligibility: EmailOfferEligibility.fromString(col(row, offerHeader))
             ).sanitized
 
             if let fileID = UUID(uuidString: col(row, recordIDHeader)) {

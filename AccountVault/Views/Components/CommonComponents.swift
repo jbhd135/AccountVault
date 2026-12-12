@@ -266,8 +266,27 @@ struct LockScreenOverlayView: View {
     }
 }
 
+/// 72h 倒计时条的文案，限购与养号共用同一个控件
+struct Cooldown72hWording {
+    let idleTitle: String
+    let countingPrefix: String
+    let countingSuffix: String
+    let readyTitle: String
+    let readySuffix: String
+
+    static let purchase = Cooldown72hWording(
+        idleTitle: "开启 72h 限购倒计时", countingPrefix: "限购倒计时", countingSuffix: "开放购买",
+        readyTitle: "72h 已开放 · 可购买", readySuffix: "解锁"
+    )
+    static let nurture = Cooldown72hWording(
+        idleTitle: "开启 72h 养号倒计时", countingPrefix: "养号倒计时", countingSuffix: "养号完成",
+        readyTitle: "72h 养号已完成", readySuffix: "完成"
+    )
+}
+
 struct AppleCooldown72hBar: View {
     let endAt: Date?
+    var wording: Cooldown72hWording = .purchase
     var hideWhenIdle: Bool = false
     let onStartOrReset: () -> Void
     let onClear: () -> Void
@@ -287,7 +306,7 @@ struct AppleCooldown72hBar: View {
                         HStack(spacing: 6) {
                             Image(systemName: "timer")
                                 .font(.caption.weight(.semibold))
-                            Text("开启 72h 限购倒计时")
+                            Text(wording.idleTitle)
                                 .font(.caption.weight(.medium))
                             Spacer()
                             Text("点击计时")
@@ -310,11 +329,11 @@ struct AppleCooldown72hBar: View {
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(Color.orange)
                         VStack(alignment: .leading, spacing: 1) {
-                            Text("限购倒计时 \(info.countdownText)")
+                            Text("\(wording.countingPrefix) \(info.countdownText)")
                                 .font(.system(.caption, design: .monospaced).weight(.bold))
                                 .foregroundStyle(Color.orange)
                                 .monospacedDigit()
-                            Text("\(info.unlockTimeText) 开放购买")
+                            Text("\(info.unlockTimeText) \(wording.countingSuffix)")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
@@ -350,10 +369,10 @@ struct AppleCooldown72hBar: View {
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(Color.green)
                         VStack(alignment: .leading, spacing: 1) {
-                            Text("72h 已开放 · 可购买")
+                            Text(wording.readyTitle)
                                 .font(.caption.weight(.bold))
                                 .foregroundStyle(Color.green)
-                            Text("已于 \(info.unlockTimeText) 解锁")
+                            Text("已于 \(info.unlockTimeText) \(wording.readySuffix)")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }

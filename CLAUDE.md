@@ -40,6 +40,7 @@ xcodebuild test -project AccountVault.xcodeproj -scheme AccountVault \
 
 ### 数据模型：`Models/AccountModels.swift`
 - `AccountRecord`：邮箱账号或 Apple ID（`AccountType`）。Apple ID 不含 2FA；`sanitized` 会清除与类型不符的字段——加载和合并时都会调用。
+- 谷歌邮箱（`isGoogleEmail`）有 72h 养号字段：`nurtureEndAt` / `nurtureDevice` / `nurtureApps`。`nurtureApps` 为空表示实时跟随该邮箱关联的订阅 App（`effectiveNurtureApps`），不是「没有」。`offerEligibility` 是订阅优惠资格，`.unset` 与「无优惠资格」含义不同。
 - `FamilyGroup` = `FamilyAppleID`（订阅 Apple ID）+ `FamilyMasterAccount`（会员主号）+ 最多 5 个 `FamilyMember`。
 - `VaultDatabase`（version 2）是持久化 / 备份 / 云同步共用的根结构。
 - **向后兼容是硬性要求**：所有 `Codable` 类型都手写 `init(from:)`，并对每个字段使用 `decodeIfPresent ?? 默认值`（甚至 `try?` 容错），以便旧版数据和未知枚举值都能解码。新增字段必须照此写，并在测试中覆盖（参见 `testLegacyV1DatabaseBackwardCompatibility`、`testLegacyAndUnknownFieldDecoding`）。
@@ -48,7 +49,7 @@ xcodebuild test -project AccountVault.xcodeproj -scheme AccountVault \
 
 ### 三条持久化 / 同步通道（相互独立）
 1. **本地加密**：`Core/CryptoVaultStorage.swift`——AES-GCM-256 加密写入 `Application Support/AccountVault/vault.enc`（另有 snapshot），密钥存 Keychain；Keychain 不可用时（未签名模拟器测试宿主报 -34018）回退为本地密钥文件。
-2. **网盘 Excel 双向同步**：通过 Security-Scoped Bookmark 绑定「文件」App 中的 `.xlsx`/`.csv`。`VaultStore.performFileSync` 流程：后台读取并用 `ExcelCodec` 解析 → 主线程执行 `FileSyncEngine.reconcile` 三方合并（以 `settings.fileSyncBaseline` 中每行指纹作为基线；两边都改则取较新一方；表格一次少大量行时拒绝删除）→ 后台导出并通过 `BoundFileIO` 协调写回 → 更新基线。表格最后一列「记录ID(勿改) / 组ID(勿改)」是行身份，修改导出格式时必须保留。
+2. **网盘 Excel 双向同步**：通过 Security-Scoped Bookmark 绑定「文件」App 中的 `.xlsx`/`.csv`。`VaultStore.performFileSync` 流程：后台读取并用 `ExcelCodec` 解析 → 主线程执行 `FileSyncEngine.reconcile` 三方合并（以 `settings.fileSyncBaseline` 中每行指纹作为基线；两边都改则取较新一方；表格一次少大量行时拒绝删除）→ 后台导出并通过 `BoundFileIO` 协调写回 → 更新基线。表格最后一列「记录ID(勿改) / 组ID(勿改)」是行身份，修改导出格式时必须保留。账号表新增列要加在记录ID列之前、已有列之后：`accountFingerprint` 会忽略第 22 列之后的空列，旧基线才不会误报冲突；还要像 `hasGoogleColumns` 那样处理旧版表格缺列的情况。
 3. **Supabase 云同步**：`Core/SupabaseCloudService.swift` 直接调 REST（无 SDK）；整个 `VaultDatabase` 在客户端用 PBKDF2-HMAC-SHA256 派生密钥 + AES-GCM 加密（`Core/VaultBackupCodec.swift`），作为单行存入 `user_vaults` 表（`supabase/schema.sql`，RLS）。多设备合并由 `VaultMergeEngine.merge`（按修改时间 + 墓碑）完成。服务器配置可来自 Info.plist（CI 注入）、App 内填写，或 `avcfg://` 配置口令。
 
 `.json` 完整备份（可选密码加密）复用同一个 `VaultBackupCodec` / `VaultMergeEngine`。
