@@ -45,6 +45,7 @@ final class CryptoVaultStorage {
         let rawData = newKey.withUnsafeBytes { Data($0) }
         if !saveKeyToKeychain(rawData) {
             try? rawData.write(to: fallbackKeyURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fallbackKeyURL.path)
         }
         return newKey
     }

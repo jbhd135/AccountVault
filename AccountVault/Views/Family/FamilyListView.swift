@@ -124,24 +124,26 @@ struct FamilyListView: View {
                         if groups.isEmpty {
                             emptyStateCard
                         } else {
-                            ForEach(groups) { group in
-                                FamilyGroupCardView(
-                                    group: group,
-                                    isExpanded: !q.isEmpty || expanded.contains(group.id),
-                                    isGroupHighlighted: highlightedGroupID == group.id,
-                                    highlightedEmail: highlightedGroupID == group.id ? highlightedEmail : nil,
-                                    highlightQuery: q,
-                                    onToggleExpand: { toggleExpand(group.id) },
-                                    onEditGroup: { editingGroup = group },
-                                    onViewAppleDetail: { viewingAppleGroup = group },
-                                    onEditGroupNote: { noteTarget = .group(group) },
-                                    onEditAppleNote: { noteTarget = .appleID(group) },
-                                    onEditMasterNote: { noteTarget = .master(group) },
-                                    onEditMemberNote: { idx in noteTarget = .member(group, idx) },
-                                    onTapEmptySlot: { quickSlotActionGroup = group },
-                                    onOpenInVault: onOpenVaultEmail
-                                )
-                                .id(group.id)
+                            CardColumns {
+                                ForEach(groups) { group in
+                                    FamilyGroupCardView(
+                                        group: group,
+                                        isExpanded: !q.isEmpty || expanded.contains(group.id),
+                                        isGroupHighlighted: highlightedGroupID == group.id,
+                                        highlightedEmail: highlightedGroupID == group.id ? highlightedEmail : nil,
+                                        highlightQuery: q,
+                                        onToggleExpand: { toggleExpand(group.id) },
+                                        onEditGroup: { editingGroup = group },
+                                        onViewAppleDetail: { viewingAppleGroup = group },
+                                        onEditGroupNote: { noteTarget = .group(group) },
+                                        onEditAppleNote: { noteTarget = .appleID(group) },
+                                        onEditMasterNote: { noteTarget = .master(group) },
+                                        onEditMemberNote: { idx in noteTarget = .member(group, idx) },
+                                        onTapEmptySlot: { quickSlotActionGroup = group },
+                                        onOpenInVault: onOpenVaultEmail
+                                    )
+                                    .id(group.id)
+                                }
                             }
                         }
                     }
@@ -214,6 +216,7 @@ struct FamilyListView: View {
             }
             .sheet(item: $editingGroup) { grp in
                 FamilyEditSheet(existing: grp)
+                .macLargeSheet()
             }
             .sheet(item: $viewingAppleGroup) { grp in
                 FamilyAppleDetailSheet(
@@ -225,9 +228,11 @@ struct FamilyListView: View {
                         }
                     }
                 )
+                .macLargeSheet()
             }
             .sheet(isPresented: $showingCreateSheet) {
                 FamilyEditSheet(existing: nil)
+                .macLargeSheet()
             }
             .sheet(item: $quickPickSubGroup) { grp in
                 AccountPickerSheet(role: .subAccounts(multiSelect: true)) { picked in
@@ -236,6 +241,7 @@ struct FamilyListView: View {
                     }
                     store.quickAddSubAccountsToFamily(groupID: grp.id, members: members)
                 }
+                .macLargeSheet()
             }
             .sheet(item: $noteTarget) { target in
                 switch target {
@@ -927,6 +933,7 @@ private struct FamilyGroupCardView: View {
                 .foregroundStyle(.secondary)
                 .padding(3)
         }
+        .macInlineMenu()
         .accessibilityLabel("家庭组操作")
     }
 

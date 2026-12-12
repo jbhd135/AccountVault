@@ -287,9 +287,11 @@ struct VaultListView: View {
                         }
                     }
                 )
+                .macLargeSheet()
             }
             .sheet(item: $editingRecord) { rec in
                 AccountEditSheet(existing: rec)
+                .macLargeSheet()
             }
             .sheet(item: $noteEditingRecord) { rec in
                 QuickNoteEditSheet(
@@ -315,9 +317,11 @@ struct VaultListView: View {
                     prefillAppleRecord: prefill.appleRecord,
                     prefillMasterRecord: prefill.masterRecord
                 )
+                .macLargeSheet()
             }
             .sheet(isPresented: $showingCreateSheet) {
                 AccountEditSheet(existing: nil)
+                .macLargeSheet()
             }
             .sheet(item: $linkingAppTarget) { target in
                 AppEmailLinkSheet(
@@ -429,8 +433,10 @@ struct VaultListView: View {
                     .padding(.horizontal, 2)
                     .padding(.top, groups.isEmpty ? 0 : 6)
 
-                    ForEach(freeRecords) { record in
-                        makeAccountCard(record: record, usages: [])
+                    CardColumns {
+                        ForEach(freeRecords) { record in
+                            makeAccountCard(record: record, usages: [])
+                        }
                     }
                 }
             }
@@ -467,9 +473,11 @@ struct VaultListView: View {
         if recs.isEmpty {
             emptyStateCard
         } else {
-            ForEach(recs) { record in
-                let usages = store.familyUsages(forEmail: record.email)
-                makeAccountCard(record: record, usages: usages)
+            CardColumns {
+                ForEach(recs) { record in
+                    let usages = store.familyUsages(forEmail: record.email)
+                    makeAccountCard(record: record, usages: usages)
+                }
             }
         }
     }
@@ -864,6 +872,7 @@ private struct AccountCardView: View {
                         .foregroundStyle(.secondary)
                         .padding(2)
                 }
+                .macInlineMenu()
             }
 
             // Email & Password (tap body to open detail)

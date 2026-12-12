@@ -200,6 +200,7 @@ final class SupabaseCloudService {
         guard let encoded = try? JSONEncoder().encode(creds) else { return }
         if !writeToKeychain(encoded) {
             try? encoded.write(to: fallbackCredentialsURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fallbackCredentialsURL.path)
         } else {
             try? FileManager.default.removeItem(at: fallbackCredentialsURL)
         }

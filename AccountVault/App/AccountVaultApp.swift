@@ -51,6 +51,21 @@ struct AccountVaultApp: App {
                     }
                 }
             }
+            #if targetEnvironment(macCatalyst)
+            .onReceive(NotificationCenter.default.publisher(for: Notification.Name("NSApplicationDidResignActiveNotification"))) { _ in
+                store.macAppDidResignActive()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: Notification.Name("NSApplicationDidBecomeActiveNotification"))) { _ in
+                store.macAppDidBecomeActive()
+            }
+            .task {
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 60_000_000_000)
+                    guard !Task.isCancelled else { return }
+                    await store.macPeriodicCloudSync()
+                }
+            }
+            #else
             .onChange(of: scenePhase) { _, newPhase in
                 switch newPhase {
                 case .active:
@@ -64,6 +79,8 @@ struct AccountVaultApp: App {
                 }
                 store.handleScenePhase(newPhase)
             }
+            #endif
         }
+        .defaultSize(width: 1080, height: 820)
     }
 }

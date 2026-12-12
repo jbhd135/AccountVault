@@ -72,6 +72,9 @@ final class VaultStore: ObservableObject {
     private var recordEmailIndexCache: [String: AccountRecord]?
     private var familyUsageIndexCache: [String: [FamilyUsageMatch]]?
     private var emailAppSubIndexCache: [String: [EmailAppSubscription]]?
+    #if targetEnvironment(macCatalyst)
+    private var macIsAway = false
+    #endif
 
     init() {
         let db = storage.loadDatabase()
@@ -299,8 +302,9 @@ final class VaultStore: ObservableObject {
                 cloudService.saveStoredCredentials(session: session, vaultKey: vaultKey, saltBase64: saltB64)
             }
 
-            let localDB = currentDatabaseSnapshot()
             let remoteRow = try await cloudService.fetchRemoteVault(config: config, session: session)
+            // 下载完成后再取本机快照：到应用合并结果之间没有 await，下载期间的编辑不会被覆盖
+            let localDB = syncNormalized(currentDatabaseSnapshot())
 
             if let row = remoteRow,
                let cipherData = Data(base64Encoded: row.ciphertext) {
@@ -332,7 +336,9 @@ final class VaultStore: ObservableObject {
                     )
                 }
                 updateCloudSyncTimestamp(note: remoteNeedsUpdate ? "已上传并合并最新数据" : "已是云端最新")
-                persist(triggerCloudSync: false)
+                if localChanged || remoteNeedsUpdate {
+                    persist(triggerCloudSync: false)
+                }
                 if !silent {
                     showToast("云端同步完成（\(familyGroups.count) 组家庭组 · \(records.count) 条账号）")
                 }
@@ -433,6 +439,17 @@ final class VaultStore: ObservableObject {
         let df = DateFormatter()
         df.dateFormat = "HH:mm:ss"
         settings.lastCloudSyncDescription = "\(df.string(from: Date())) · \(note)"
+    }
+
+    /// 云端 JSON 的时间只精确到秒；先按同样精度处理本机数据，避免内容没变却每次都判定为需要上传
+    private func syncNormalized(_ db: VaultDatabase) -> VaultDatabase {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard let data = try? encoder.encode(db),
+              let copy = try? decoder.decode(VaultDatabase.self, from: data) else { return db }
+        return copy
     }
 
     private func databasesContentEqual(_ a: VaultDatabase, _ b: VaultDatabase) -> Bool {
@@ -1689,12 +1706,21 @@ final class VaultStore: ObservableObject {
 
     // MARK: - Files App Cloud Drive Sync (Zero Special Entitlements)
 
+    // Mac 沙盒只认带安全作用域的书签；iPhone 上用普通书签即可
+    #if targetEnvironment(macCatalyst)
+    private static let bookmarkCreationOptions: URL.BookmarkCreationOptions = .withSecurityScope
+    private static let bookmarkResolutionOptions: URL.BookmarkResolutionOptions = .withSecurityScope
+    #else
+    private static let bookmarkCreationOptions: URL.BookmarkCreationOptions = .minimalBookmark
+    private static let bookmarkResolutionOptions: URL.BookmarkResolutionOptions = []
+    #endif
+
     func bindSyncFile(url: URL) {
         let accessed = url.startAccessingSecurityScopedResource()
         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
 
         do {
-            let bookmarkData = try url.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil)
+            let bookmarkData = try url.bookmarkData(options: Self.bookmarkCreationOptions, includingResourceValuesForKeys: nil, relativeTo: nil)
             UserDefaults.standard.set(bookmarkData, forKey: bookmarkKey)
             boundSyncFileName = url.lastPathComponent
             settings.syncFormat = url.pathExtension.lowercased() == "csv" ? .csv : .xlsx
@@ -1761,11 +1787,11 @@ final class VaultStore: ObservableObject {
         let ext = url.pathExtension
         do {
             // 1. Read + parse off the main thread.
-            let parsed: (ExcelImportResult?, Date?) = try await Task.detached(priority: .utility) { () async throws -> (ExcelImportResult?, Date?) in
+            let parsed: (ExcelImportResult?, Date?, Data?) = try await Task.detached(priority: .utility) { () async throws -> (ExcelImportResult?, Date?, Data?) in
                 let read = try BoundFileIO.read(url: url)
-                guard let data = read.data, !data.isEmpty else { return (nil, read.modifiedAt) }
+                guard let data = read.data, !data.isEmpty else { return (nil, read.modifiedAt, nil) }
                 let imported = try ExcelCodec.importFile(data: data, fileExtension: ext)
-                return (imported, read.modifiedAt)
+                return (imported, read.modifiedAt, data)
             }.value
 
             // 2. Three-way merge on the main actor (fast, no awaits → no interleaving edits).
@@ -1807,7 +1833,10 @@ final class VaultStore: ObservableObject {
                 case .xlsx: data = ExcelCodec.exportXLSX(records: snapshotRecords, familyGroups: snapshotGroups)
                 case .csv: data = ExcelCodec.exportAccountsCSV(records: snapshotRecords)
                 }
-                try BoundFileIO.write(data, to: url)
+                // 内容没变就不重写，避免和正在电脑上打开的 Excel 冲突
+                if data != parsed.2 {
+                    try BoundFileIO.write(data, to: url)
+                }
             }.value
 
             settings.fileSyncBaseline = ExcelCodec.syncBaseline(records: snapshotRecords, familyGroups: snapshotGroups, format: format)
@@ -1856,13 +1885,13 @@ final class VaultStore: ObservableObject {
     private func resolveBoundURL() -> URL? {
         guard let data = UserDefaults.standard.data(forKey: bookmarkKey) else { return nil }
         var isStale = false
-        guard let url = try? URL(resolvingBookmarkData: data, options: [], relativeTo: nil, bookmarkDataIsStale: &isStale) else {
+        guard let url = try? URL(resolvingBookmarkData: data, options: Self.bookmarkResolutionOptions, relativeTo: nil, bookmarkDataIsStale: &isStale) else {
             return nil
         }
         if isStale {
             let accessed = url.startAccessingSecurityScopedResource()
             defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-            if let refreshed = try? url.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil) {
+            if let refreshed = try? url.bookmarkData(options: Self.bookmarkCreationOptions, includingResourceValuesForKeys: nil, relativeTo: nil) {
                 UserDefaults.standard.set(refreshed, forKey: bookmarkKey)
             }
         }
@@ -1978,6 +2007,30 @@ final class VaultStore: ObservableObject {
             break
         }
     }
+
+    // MARK: - Mac 窗口激活 / 离开
+
+    #if targetEnvironment(macCatalyst)
+    /// Mac 上切到别的 App 时 scenePhase 不变，改由 App 激活状态驱动同步与锁定。
+    /// Touch ID 弹窗本身也会让 App 失去激活，验证期间的切换要忽略，否则取消后会反复弹窗。
+    func macAppDidResignActive() {
+        guard !isAuthenticating else { return }
+        macIsAway = true
+        handleScenePhase(.background)
+    }
+
+    func macAppDidBecomeActive() {
+        guard macIsAway else { return }
+        macIsAway = false
+        handleScenePhase(.active)
+    }
+
+    /// 窗口一直开着时定期拉取，手机上的修改不用切换窗口也能看到
+    func macPeriodicCloudSync() async {
+        guard !requiresAuthGate, cloudSession != nil, settings.cloudSyncAutoEnabled else { return }
+        await syncCloudNow(silent: true)
+    }
+    #endif
 
     // MARK: - Synthetic Demo Data (Safe for Public Repo)
 

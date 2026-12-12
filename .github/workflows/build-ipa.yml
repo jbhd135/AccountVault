@@ -107,6 +107,37 @@ jobs:
           zip -qr "../${NAME}.ipa" Payload
           ls -lh "../${NAME}.ipa"
 
+      - name: Build Mac App (Mac Catalyst, ad-hoc signed)
+        id: mac
+        run: |
+          xcodebuild build \
+            -project AccountVault.xcodeproj \
+            -scheme AccountVault \
+            -configuration Release \
+            -destination "generic/platform=macOS,variant=Mac Catalyst" \
+            -derivedDataPath build/mac \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO
+          APP=build/mac/Build/Products/Release-maccatalyst/AccountVault.app
+          /usr/libexec/PlistBuddy -c "Delete :LSRequiresIPhoneOS" "$APP/Contents/Info.plist" || true
+          # 没有开发者证书：用临时签名 + 沙盒权限，首次打开需在「隐私与安全性」里允许
+          codesign --force --sign - --entitlements AccountVault-Mac.entitlements "$APP"
+          codesign --verify --deep --strict "$APP"
+          codesign -d --entitlements - "$APP" 2>&1 | grep -q app-sandbox
+          lipo -archs "$APP/Contents/MacOS/AccountVault"
+          NAME="${{ steps.package.outputs.name }}"
+          NAME="${NAME%-unsigned}-mac"
+          echo "name=${NAME}" >> "$GITHUB_OUTPUT"
+          ditto -c -k --keepParent "$APP" "build/${NAME}.zip"
+          ls -lh "build/${NAME}.zip"
+
+      - name: Upload Mac App Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.mac.outputs.name }}
+          path: build/${{ steps.mac.outputs.name }}.zip
+          retention-days: 30
+
       - name: Upload Unsigned IPA Artifact
         uses: actions/upload-artifact@v4
         with:
@@ -118,4 +149,6 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: build/${{ steps.package.outputs.name }}.ipa
+          files: |
+            build/${{ steps.package.outputs.name }}.ipa
+            build/${{ steps.mac.outputs.name }}.zip
