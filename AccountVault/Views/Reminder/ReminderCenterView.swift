@@ -356,6 +356,7 @@ struct ReminderCenterView: View {
                         .background(Color(.tertiarySystemFill))
                         .clipShape(RoundedRectangle(cornerRadius: 6))
                 }
+                .macInlineMenu()
             }
         }
         .padding(.horizontal, 10)
@@ -378,7 +379,12 @@ struct ReminderCenterView: View {
 
     private func enableNotifications() async {
         if authStatus == .denied {
-            if let url = URL(string: UIApplication.openSettingsURLString) {
+            #if targetEnvironment(macCatalyst)
+            let settingsURL = "x-apple.systempreferences:com.apple.Notifications-Settings.extension"
+            #else
+            let settingsURL = UIApplication.openSettingsURLString
+            #endif
+            if let url = URL(string: settingsURL) {
                 await UIApplication.shared.open(url)
             }
             return

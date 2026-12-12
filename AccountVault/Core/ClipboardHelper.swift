@@ -14,7 +14,20 @@ enum ClipboardHelper {
         if localOnly {
             options[.localOnly] = true
         }
+        #if targetEnvironment(macCatalyst)
+        // nspasteboard.org 约定：让剪贴板历史类工具不要记录账号密码
+        let item: [String: Any] = [UTType.utf8PlainText.identifier: trimmed, "org.nspasteboard.ConcealedType": Data()]
+        UIPasteboard.general.setItems([item], options: options)
+        if clearAfterSeconds > 0 {
+            // macOS 不保证遵守过期时间，自己定时清空；期间复制过别的内容就不动
+            let stamp = UIPasteboard.general.changeCount
+            DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(clearAfterSeconds)) {
+                if UIPasteboard.general.changeCount == stamp { UIPasteboard.general.items = [] }
+            }
+        }
+        #else
         UIPasteboard.general.setItems([[UTType.plainText.identifier: trimmed]], options: options)
+        #endif
 
         let generator = UIImpactFeedbackGenerator(style: .light)
         generator.impactOccurred()

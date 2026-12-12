@@ -100,6 +100,7 @@ struct MainTabView: View {
                 onClose: { importSheetMode = nil }
             )
             .environmentObject(store)
+            .macLargeSheet()
         }
         .task {
             store.performStartupMaintenance()

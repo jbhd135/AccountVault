@@ -423,6 +423,7 @@ struct FamilyTreeView: View {
                 } label: {
                     moreMenuLabel
                 }
+                .macInlineMenu()
             }
 
             Button {
@@ -496,6 +497,7 @@ struct FamilyTreeView: View {
                             .foregroundStyle(app.brandColor)
                             .clipShape(RoundedRectangle(cornerRadius: 8))
                         }
+                        .macInlineMenu()
                     }
                 }
             }
@@ -571,6 +573,7 @@ struct FamilyTreeView: View {
                 } label: {
                     moreMenuLabel
                 }
+                .macInlineMenu()
             }
 
             Button {
@@ -695,6 +698,7 @@ struct FamilyTreeView: View {
                 } label: {
                     moreMenuLabel
                 }
+                .macInlineMenu()
             }
 
             if !member.note.isEmpty || isUrgent {

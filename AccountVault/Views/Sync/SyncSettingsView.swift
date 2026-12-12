@@ -290,10 +290,13 @@ struct SyncSettingsView: View {
                         }
                     }
 
+                    #if !targetEnvironment(macCatalyst)
                     Toggle("切到后台多任务自动模糊防偷窥", isOn: $store.settings.blurInBackground)
                         .onChange(of: store.settings.blurInBackground) { _, _ in
                             store.persist(triggerCloudSync: false)
                         }
+
+                    #endif
 
                     Toggle("默认隐藏密码与密保明文", isOn: $store.settings.hideSecretsByDefault)
                         .onChange(of: store.settings.hideSecretsByDefault) { _, newValue in

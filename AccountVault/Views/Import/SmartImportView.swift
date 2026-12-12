@@ -170,6 +170,7 @@ struct SmartImportView: View {
                 } label: {
                     optionChip(title: "状态", value: defaultStatus.rawValue)
                 }
+                .macInlineMenu()
 
                 Menu {
                     ForEach(DuplicateImportStrategy.allCases) { s in
@@ -178,6 +179,7 @@ struct SmartImportView: View {
                 } label: {
                     optionChip(title: "重复", value: duplicateStrategy.rawValue)
                 }
+                .macInlineMenu()
 
                 TextField("批量标签", text: $batchTag)
                     .font(.caption)
@@ -207,6 +209,7 @@ struct SmartImportView: View {
                     } label: {
                         optionChip(title: "会员", value: defaultMembershipTier.rawValue)
                     }
+                    .macInlineMenu()
 
                     Menu {
                         ForEach(EmailSubscriptionMethod.allCases) { m in
@@ -220,6 +223,7 @@ struct SmartImportView: View {
                     } label: {
                         optionChip(title: "订阅", value: defaultSubscriptionMethod.rawValue)
                     }
+                    .macInlineMenu()
 
                     Menu {
                         ForEach(EmailSaleStatus.allCases) { st in
@@ -233,6 +237,7 @@ struct SmartImportView: View {
                     } label: {
                         optionChip(title: "销售", value: defaultSaleStatus.rawValue)
                     }
+                    .macInlineMenu()
 
                     Spacer(minLength: 0)
                 }
@@ -427,6 +432,7 @@ struct SmartImportView: View {
                         } label: {
                             inlineChip(title: "会员", value: r.membershipTier.rawValue, tint: r.membershipTier == .none ? .secondary : .orange)
                         }
+                        .macInlineMenu()
 
                         Menu {
                             ForEach(EmailSubscriptionMethod.allCases) { m in
@@ -437,6 +443,7 @@ struct SmartImportView: View {
                         } label: {
                             inlineChip(title: "订阅", value: r.subscriptionMethod.rawValue, tint: r.subscriptionMethod == .unset ? .secondary : .blue)
                         }
+                        .macInlineMenu()
 
                         Menu {
                             ForEach(EmailSaleStatus.allCases) { st in
@@ -447,6 +454,7 @@ struct SmartImportView: View {
                         } label: {
                             inlineChip(title: "销售", value: r.saleStatus.rawValue, tint: r.saleStatus == .sold ? .pink : .secondary)
                         }
+                        .macInlineMenu()
 
                         Spacer(minLength: 0)
                     }
@@ -569,6 +577,7 @@ struct SmartImportView: View {
                             } label: {
                                 FamilyPlanBadge(plan: grp.planType)
                             }
+                            .macInlineMenu()
                             Text("组 #\(idx + 1) · \(grp.name)")
                                 .font(.caption.weight(.bold))
                                 .lineLimit(1)

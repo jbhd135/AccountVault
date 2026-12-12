@@ -453,3 +453,42 @@ struct AppleCooldown72hBar: View {
         .transition(.opacity.combined(with: .move(edge: .top)))
     }
 }
+
+/// 卡片列表：iPhone 保持单列；Mac 窗口变宽时自动分成多列
+struct CardColumns<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        #if targetEnvironment(macCatalyst)
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 370), spacing: 12, alignment: .top)], spacing: 12, content: content)
+        #else
+        content()
+        #endif
+    }
+}
+
+extension View {
+    /// Mac 上默认弹窗很小，录入 / 详情类弹窗改用整页尺寸；iPhone 不受影响
+    @ViewBuilder
+    func macLargeSheet() -> some View {
+        #if targetEnvironment(macCatalyst)
+        if #available(iOS 18.0, *) {
+            presentationSizing(.page)
+        } else {
+            self
+        }
+        #else
+        self
+        #endif
+    }
+
+    /// Mac 默认用系统按钮画菜单，会丢掉自定义标签样式并把图标放大；改为按标签原样显示
+    @ViewBuilder
+    func macInlineMenu() -> some View {
+        #if targetEnvironment(macCatalyst)
+        menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
+        #else
+        self
+        #endif
+    }
+}

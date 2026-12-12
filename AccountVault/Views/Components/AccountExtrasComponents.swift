@@ -701,6 +701,7 @@ struct OfferEligibilityPill: View {
             .clipShape(Capsule())
             .fixedSize(horizontal: true, vertical: false)
         }
+        .macInlineMenu()
         .accessibilityLabel("订阅优惠资格：\(offer.rawValue)")
     }
 }
@@ -862,6 +863,7 @@ struct NurtureSection: View {
             }
             .contentShape(Rectangle())
         }
+        .macInlineMenu()
         .accessibilityLabel("养号 App：\(apps.isEmpty ? "未设置" : SubscribedApp.joined(apps))")
     }
 
