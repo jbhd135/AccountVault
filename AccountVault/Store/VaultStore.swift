@@ -791,6 +791,14 @@ final class VaultStore: ObservableObject {
         return recordEmailIndexCache?[key]
     }
 
+    /// 同一邮箱可能同时存为 Apple ID 和邮箱账号，这里只取谷歌邮箱那条
+    func findGoogleEmail(byEmail email: String) -> AccountRecord? {
+        guard let found = findRecord(byEmail: email) else { return nil }
+        if found.isGoogleEmail { return found }
+        let key = FamilyHierarchyIndex.normalizedEmailKey(email)
+        return records.first { $0.isGoogleEmail && FamilyHierarchyIndex.normalizedEmailKey($0.email) == key }
+    }
+
     func appSubscriptions(forEmail email: String) -> [EmailAppSubscription] {
         let key = FamilyHierarchyIndex.normalizedEmailKey(email)
         guard !key.isEmpty else { return [] }

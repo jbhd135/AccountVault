@@ -705,6 +705,70 @@ struct OfferEligibilityPill: View {
     }
 }
 
+/// 家庭组 / 关系树里的谷歌邮箱：一行显示优惠资格与养号状态，点「养号」就地展开完整操作
+struct GoogleEmailQuickRow: View {
+    @EnvironmentObject private var store: VaultStore
+    let email: String
+
+    @State private var isExpanded = false
+
+    var body: some View {
+        if let record = store.findGoogleEmail(byEmail: email) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    nurturePill(record)
+                    OfferEligibilityPill(offer: record.offerEligibility) { offer in
+                        store.setOfferEligibility(accountID: record.id, offer)
+                    }
+                    Spacer(minLength: 0)
+                }
+                if isExpanded {
+                    NurtureSection(record: record, subscriptions: store.appSubscriptions(forEmail: record.email))
+                }
+            }
+        }
+    }
+
+    private func nurturePill(_ record: AccountRecord) -> some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.2)) { isExpanded.toggle() }
+        } label: {
+            TimelineView(.periodic(from: .now, by: 1.0)) { context in
+                let info = Cooldown72hHelper.evaluate(endAt: record.nurtureEndAt, now: context.date)
+                let tint: Color = info.state == .counting ? .orange : (info.state == .ready ? .green : .accentColor)
+                HStack(spacing: 3) {
+                    Image(systemName: info.state == .ready ? "checkmark.circle.fill" : "timer")
+                        .font(.system(size: 9, weight: .semibold))
+                    Text(nurtureTitle(info, device: record.nurtureDevice))
+                        .monospacedDigit()
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 7, weight: .bold))
+                        .rotationEffect(.degrees(isExpanded ? 180 : 0))
+                }
+                .font(.caption2.weight(.semibold))
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(tint.opacity(0.14))
+                .foregroundStyle(tint)
+                .clipShape(Capsule())
+                .fixedSize(horizontal: true, vertical: false)
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint(isExpanded ? "收起养号设置" : "展开养号设置")
+    }
+
+    private func nurtureTitle(_ info: Cooldown72hInfo, device: NurtureDevice?) -> String {
+        let status: String
+        switch info.state {
+        case .idle: status = "72h 养号"
+        case .counting: status = "养号 \(info.countdownText)"
+        case .ready: status = "养号完成"
+        }
+        return device.map { "\(status) · \($0.rawValue)" } ?? status
+    }
+}
+
 /// 谷歌邮箱养号区：72h 倒计时 + 设备单选 + 养号 App（默认跟随订阅 App）
 struct NurtureSection: View {
     @EnvironmentObject private var store: VaultStore
