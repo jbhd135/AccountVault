@@ -344,6 +344,14 @@ struct SyncSettingsView: View {
                         store.loadSyntheticDemoData()
                     }
                 }
+
+                Section("关于") {
+                    HStack {
+                        Text("当前版本")
+                        Spacer()
+                        Text(appVersionText).foregroundStyle(.secondary)
+                    }
+                }
             }
             .navigationTitle("设置")
             .navigationBarTitleDisplayMode(.inline)
@@ -430,6 +438,13 @@ struct SyncSettingsView: View {
                 }
             }
         }
+    }
+
+    private var appVersionText: String {
+        let info = Bundle.main.infoDictionary
+        let version = info?["CFBundleShortVersionString"] as? String ?? "?"
+        let build = info?["CFBundleVersion"] as? String ?? "?"
+        return "\(version) (\(build))"
     }
 
     private var allowedTypesForCurrentPurpose: [UTType] {

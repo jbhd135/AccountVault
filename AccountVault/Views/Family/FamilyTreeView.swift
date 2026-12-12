@@ -294,6 +294,10 @@ struct FamilyTreeView: View {
                 }
             }
 
+            if role != .appleID && !isEmpty {
+                GoogleEmailQuickRow(email: trimmed)
+            }
+
             if !secret.isEmpty {
                 liveTOTPStrip(secret: secret)
             }
@@ -597,6 +601,8 @@ struct FamilyTreeView: View {
                 .buttonStyle(.plain)
             }
 
+            GoogleEmailQuickRow(email: master.email)
+
             if !master.totpSecret.isEmpty {
                 liveTOTPStrip(secret: master.totpSecret, title: "主号 2FA")
             }
@@ -720,6 +726,8 @@ struct FamilyTreeView: View {
                 }
                 .padding(.leading, 26)
             }
+
+            GoogleEmailQuickRow(email: member.email)
         }
         .padding(.horizontal, 9)
         .padding(.vertical, 7)
