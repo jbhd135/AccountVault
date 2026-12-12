@@ -527,7 +527,11 @@ final class VaultStore: ObservableObject {
     func renewReminderItem(_ item: ExpiryReminderItem, months: Int) {
         switch item.kind {
         case .appleIDRenewal, .cardRenewal:
-            if let gid = item.groupID { renewFamilyGroupSubscription(groupID: gid, months: months) }
+            if let gid = item.groupID {
+                renewFamilyGroupSubscription(groupID: gid, months: months)
+            } else if let rid = item.recordID {
+                renewAppleAccount(id: rid, months: months)
+            }
         case .familyMaster:
             if let gid = item.groupID { renewFamilyMaster(groupID: gid, months: months) }
         case .familyMember:
@@ -553,9 +557,14 @@ final class VaultStore: ObservableObject {
         for i in familyGroups.indices {
             familyGroups[i] = normalizedFamilyDates(familyGroups[i], now: now)
         }
-        for i in records.indices where records[i].type == .email {
-            let n = ExpiryDateHelper.normalizedFull(records[i].subscriptionExpiry, referenceDate: now)
-            if n != records[i].subscriptionExpiry { records[i].subscriptionExpiry = n }
+        for i in records.indices {
+            if records[i].type == .email {
+                let n = ExpiryDateHelper.normalizedFull(records[i].subscriptionExpiry, referenceDate: now)
+                if n != records[i].subscriptionExpiry { records[i].subscriptionExpiry = n }
+            } else {
+                let n = ExpiryDateHelper.normalizedFull(records[i].appleRenewalDate, referenceDate: now)
+                if n != records[i].appleRenewalDate { records[i].appleRenewalDate = n }
+            }
         }
         for g in familyGroups {
             syncFamilyAccountsIntoVault(g, now: now)
@@ -634,6 +643,7 @@ final class VaultStore: ObservableObject {
 
         // Apple ID
         let apple = g.appleID
+        let appleRenewal = soleGroupIndex(forAppleID: apple.email).map { familyGroups[$0].id } == g.id ? g.renewalDate : ""
         if g.subscriptionSource == .appleID, !apple.email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             if upsertVaultRecord(
                 email: apple.email,
@@ -652,7 +662,8 @@ final class VaultStore: ObservableObject {
                         subscribedApps: apple.subscribedApps,
                         balanceAmount: apple.balanceAmount,
                         balanceCurrency: apple.balanceCurrency,
-                        subscribedAppEmails: apple.subscribedAppEmails
+                        subscribedAppEmails: apple.subscribedAppEmails,
+                        appleRenewalDate: appleRenewal
                     )
                 },
                 merge: { r in
@@ -664,6 +675,7 @@ final class VaultStore: ObservableObject {
                         r.balanceAmount = apple.balanceAmount
                         r.balanceCurrency = apple.balanceCurrency
                     }
+                    if !appleRenewal.isEmpty { r.appleRenewalDate = appleRenewal }
                     r.subscribedApps = SubscribedApp.normalized(r.subscribedApps + apple.subscribedApps)
                     for (k, v) in apple.subscribedAppEmails where r.subscribedAppEmails[k] == nil {
                         r.subscribedAppEmails[k] = v
@@ -755,6 +767,37 @@ final class VaultStore: ObservableObject {
                 changed = true
             }
             if changed { familyGroups[gi].updatedAt = now }
+        }
+    }
+
+    /// 用这个 Apple ID 订阅的唯一家庭组；同时用于多个组时各组续费日可能不同，返回 nil 表示不互相同步
+    private func soleGroupIndex(forAppleID rawEmail: String) -> Int? {
+        let key = FamilyHierarchyIndex.normalizedEmailKey(rawEmail)
+        guard !key.isEmpty else { return nil }
+        let matches = familyGroups.indices.filter {
+            familyGroups[$0].subscriptionSource == .appleID
+                && FamilyHierarchyIndex.normalizedEmailKey(familyGroups[$0].appleID.email) == key
+        }
+        return matches.count == 1 ? matches[0] : nil
+    }
+
+    /// Apple ID 续费日在账号库修改后，同步到它所在的家庭组
+    private func propagateAppleRenewalToFamily(email: String, date: String, now: Date) {
+        guard let gi = soleGroupIndex(forAppleID: email), familyGroups[gi].renewalDate != date else { return }
+        familyGroups[gi].renewalDate = date
+        familyGroups[gi].updatedAt = now
+    }
+
+    /// 家庭组续费日修改后，同步到账号库里的 Apple ID
+    private func syncGroupRenewalToVault(groupIndex gi: Int, now: Date) {
+        let group = familyGroups[gi]
+        guard soleGroupIndex(forAppleID: group.appleID.email) == gi else { return }
+        let key = FamilyHierarchyIndex.normalizedEmailKey(group.appleID.email)
+        for i in records.indices where records[i].type == .appleID
+            && FamilyHierarchyIndex.normalizedEmailKey(records[i].email) == key
+            && records[i].appleRenewalDate != group.renewalDate {
+            records[i].appleRenewalDate = group.renewalDate
+            records[i].updatedAt = now
         }
     }
 
@@ -942,6 +985,12 @@ final class VaultStore: ObservableObject {
         if clean.type == .email {
             clean.subscriptionExpiry = ExpiryDateHelper.normalizedFull(clean.subscriptionExpiry)
             propagateEmailExpiryToFamilies(email: clean.email, expiry: clean.subscriptionExpiry, now: clean.updatedAt)
+        } else {
+            clean.appleRenewalDate = ExpiryDateHelper.normalizedFull(clean.appleRenewalDate)
+            let previous = records.first { $0.id == clean.id }?.appleRenewalDate ?? ""
+            if clean.appleRenewalDate != previous {
+                propagateAppleRenewalToFamily(email: clean.email, date: clean.appleRenewalDate, now: clean.updatedAt)
+            }
         }
         deletedRecordIDs.removeValue(forKey: clean.id.uuidString)
         if let idx = records.firstIndex(where: { $0.id == clean.id }) {
@@ -1012,6 +1061,28 @@ final class VaultStore: ObservableObject {
         })
     }
 
+    /// Apple ID 已续费：续费日顺延，并同步到所在家庭组
+    func renewAppleAccount(id: UUID, months: Int = 1) {
+        guard let idx = records.firstIndex(where: { $0.id == id }), records[idx].type == .appleID else { return }
+        let now = Date()
+        let original = burstOriginal(key: "apple:\(id.uuidString)", current: records[idx].appleRenewalDate)
+        let next = ExpiryDateHelper.renewFromToday(records[idx].appleRenewalDate, addingMonths: months, referenceDate: now)
+        records[idx].appleRenewalDate = next
+        records[idx].updatedAt = now
+        propagateAppleRenewalToFamily(email: records[idx].email, date: next, now: now)
+        persist()
+        showToast("下次续费日：\(next)", action: ToastAction(title: "撤销") { [weak self] in
+            guard let self, let i = self.records.firstIndex(where: { $0.id == id }) else { return }
+            let t = Date()
+            self.records[i].appleRenewalDate = original
+            self.records[i].updatedAt = t
+            self.propagateAppleRenewalToFamily(email: self.records[i].email, date: original, now: t)
+            self.renewBurst = nil
+            self.persist()
+            self.showToast(original.isEmpty ? "已撤销，恢复为未设日期" : "已撤销，恢复为 \(original)")
+        })
+    }
+
     /// 点一下「未售 / 已售」标签即切换
     func toggleSaleStatus(accountID: UUID) {
         guard let idx = records.firstIndex(where: { $0.id == accountID }), records[idx].type == .email else { return }
@@ -1050,6 +1121,8 @@ final class VaultStore: ObservableObject {
             clean.updatedAt = Date()
             if clean.type == .email {
                 clean.subscriptionExpiry = ExpiryDateHelper.normalizedFull(clean.subscriptionExpiry)
+            } else {
+                clean.appleRenewalDate = ExpiryDateHelper.normalizedFull(clean.appleRenewalDate)
             }
             guard !clean.email.isEmpty || !clean.password.isEmpty else {
                 skipped += 1
@@ -1073,6 +1146,9 @@ final class VaultStore: ObservableObject {
                         if clean.offerEligibility == .unset { clean.offerEligibility = records[existingIdx].offerEligibility }
                     }
                     if clean.type == .appleID {
+                        if clean.appleRenewalDate.isEmpty {
+                            clean.appleRenewalDate = records[existingIdx].appleRenewalDate
+                        }
                         if clean.cooldownEndAt == nil {
                             clean.cooldownEndAt = records[existingIdx].cooldownEndAt
                         }
@@ -1092,6 +1168,9 @@ final class VaultStore: ObservableObject {
                     }
                     deletedRecordIDs.removeValue(forKey: clean.id.uuidString)
                     records[existingIdx] = clean
+                    if clean.type == .appleID, !clean.appleRenewalDate.isEmpty {
+                        propagateAppleRenewalToFamily(email: clean.email, date: clean.appleRenewalDate, now: clean.updatedAt)
+                    }
                     updated += 1
                 case .keepBoth:
                     clean.id = UUID()
@@ -1128,8 +1207,10 @@ final class VaultStore: ObservableObject {
         deletedFamilyGroupIDs.removeValue(forKey: clean.id.uuidString)
         let addedToVault: Int
         if let idx = familyGroups.firstIndex(where: { $0.id == clean.id }) {
+            let previousRenewal = familyGroups[idx].renewalDate
             familyGroups[idx] = clean
             addedToVault = syncFamilyAccountsIntoVault(clean, now: clean.updatedAt)
+            if clean.renewalDate != previousRenewal { syncGroupRenewalToVault(groupIndex: idx, now: clean.updatedAt) }
             showToast(addedToVault > 0 ? "已更新家庭组，并加入账号库 \(addedToVault) 个" : "已更新家庭组")
         } else {
             familyGroups.insert(clean, at: 0)
@@ -1275,7 +1356,9 @@ final class VaultStore: ObservableObject {
             balanceCurrency: record.balanceCurrency,
             subscribedAppEmails: record.subscribedAppEmails
         )
+        if familyGroups[idx].renewalDate.isEmpty { familyGroups[idx].renewalDate = record.appleRenewalDate }
         familyGroups[idx].updatedAt = Date()
+        syncGroupRenewalToVault(groupIndex: idx, now: familyGroups[idx].updatedAt)
         persist()
         showToast("已设为「\(familyGroups[idx].name)」的订阅 Apple ID")
     }
@@ -1405,11 +1488,13 @@ final class VaultStore: ObservableObject {
         let next = ExpiryDateHelper.renewFromToday(familyGroups[gIdx].renewalDate, addingMonths: months, referenceDate: now)
         familyGroups[gIdx].renewalDate = next
         familyGroups[gIdx].updatedAt = now
+        syncGroupRenewalToVault(groupIndex: gIdx, now: now)
         persist()
         showToast("下次订阅续费日：\(next)", action: ToastAction(title: "撤销") { [weak self] in
             guard let self, let g = self.familyGroups.firstIndex(where: { $0.id == groupID }) else { return }
             self.familyGroups[g].renewalDate = original
             self.familyGroups[g].updatedAt = Date()
+            self.syncGroupRenewalToVault(groupIndex: g, now: self.familyGroups[g].updatedAt)
             self.renewBurst = nil
             self.persist()
             self.showToast(original.isEmpty ? "已撤销" : "已撤销，恢复为 \(original)")
@@ -1807,8 +1892,13 @@ final class VaultStore: ObservableObject {
                     fileModifiedAt: parsed.1
                 )
                 if outcome.changedLocalData {
+                    let oldRenewals = Dictionary(records.map { ($0.id, $0.appleRenewalDate) }, uniquingKeysWith: { a, _ in a })
                     records = outcome.records.map { $0.sanitized }
                     familyGroups = outcome.familyGroups
+                    // 在表格里改了 Apple ID 续费日的，同步到家庭组，否则下次启动会被家庭组的旧日期覆盖
+                    for r in records where r.type == .appleID && oldRenewals[r.id].map({ $0 != r.appleRenewalDate }) == true {
+                        propagateAppleRenewalToFamily(email: r.email, date: ExpiryDateHelper.normalizedFull(r.appleRenewalDate), now: Date())
+                    }
                     let now = Date()
                     for id in outcome.deletedRecordIDs { deletedRecordIDs[id.uuidString] = now }
                     for id in outcome.deletedGroupIDs { deletedFamilyGroupIDs[id.uuidString] = now }

@@ -557,6 +557,7 @@ struct EmailSalePills: View {
 struct SubscriptionExpiryEditor: View {
     @Binding var expiry: String
     var compact: Bool = false
+    var placeholder = "订阅到期(如 2026/12/31 或 1231)"
 
     @State private var showCalendar = false
 
@@ -579,7 +580,7 @@ struct SubscriptionExpiryEditor: View {
     var body: some View {
         VStack(alignment: .leading, spacing: compact ? 6 : 8) {
             HStack(spacing: 8) {
-                TextField("订阅到期(如 2026/12/31 或 1231)", text: $expiry)
+                TextField(placeholder, text: $expiry)
                     .font(compact ? .system(.caption, design: .monospaced) : .system(.subheadline, design: .monospaced))
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()

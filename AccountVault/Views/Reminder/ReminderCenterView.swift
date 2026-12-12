@@ -196,7 +196,7 @@ struct ReminderCenterView: View {
                 .foregroundStyle(.green)
             Text("暂无需要关注的到期项")
                 .font(.subheadline.weight(.semibold))
-            Text("给家庭组设置订阅续费日、给邮箱设置会员到期时间后，会自动汇总到这里")
+            Text("给 Apple ID 或家庭组设置续费日、给邮箱设置会员到期时间后，会自动汇总到这里")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)

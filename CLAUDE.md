@@ -43,6 +43,7 @@ xcodebuild test -project AccountVault.xcodeproj -scheme AccountVault \
 ### 数据模型：`Models/AccountModels.swift`
 - `AccountRecord`：邮箱账号或 Apple ID（`AccountType`）。Apple ID 不含 2FA；`sanitized` 会清除与类型不符的字段——加载和合并时都会调用。
 - 谷歌邮箱（`isGoogleEmail`）有 72h 养号字段：`nurtureEndAt` / `nurtureDevice` / `nurtureApps`。`nurtureApps` 为空表示实时跟随该邮箱关联的订阅 App（`effectiveNurtureApps`），不是「没有」。`offerEligibility` 是订阅优惠资格，`.unset` 与「无优惠资格」含义不同。
+- Apple ID 的续费日是 `appleRenewalDate`（不复用邮箱的 `subscriptionExpiry`）。该 Apple ID 只属于一个家庭组时与 `FamilyGroup.renewalDate` 双向同步，属于多个组时不同步；提醒按「邮箱 + 日期」去重。
 - `FamilyGroup` = `FamilyAppleID`（订阅 Apple ID）+ `FamilyMasterAccount`（会员主号）+ 最多 5 个 `FamilyMember`。
 - `VaultDatabase`（version 2）是持久化 / 备份 / 云同步共用的根结构。
 - **向后兼容是硬性要求**：所有 `Codable` 类型都手写 `init(from:)`，并对每个字段使用 `decodeIfPresent ?? 默认值`（甚至 `try?` 容错），以便旧版数据和未知枚举值都能解码。新增字段必须照此写，并在测试中覆盖（参见 `testLegacyV1DatabaseBackwardCompatibility`、`testLegacyAndUnknownFieldDecoding`）。

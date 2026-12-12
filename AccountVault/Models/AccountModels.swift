@@ -339,6 +339,8 @@ struct AccountRecord: Identifiable, Codable, Hashable {
     var nurtureApps: [SubscribedApp] = []
     /// 谷歌邮箱：订阅优惠资格
     var offerEligibility: EmailOfferEligibility = .unset
+    /// Apple ID：下次自动续费日期（格式同 subscriptionExpiry）。只属于一个家庭组时与该组的续费日互相同步
+    var appleRenewalDate: String = ""
 
     init(
         id: UUID = UUID(),
@@ -367,7 +369,8 @@ struct AccountRecord: Identifiable, Codable, Hashable {
         nurtureEndAt: Date? = nil,
         nurtureDevice: NurtureDevice? = nil,
         nurtureApps: [SubscribedApp] = [],
-        offerEligibility: EmailOfferEligibility = .unset
+        offerEligibility: EmailOfferEligibility = .unset,
+        appleRenewalDate: String = ""
     ) {
         self.id = id
         self.type = type
@@ -397,6 +400,7 @@ struct AccountRecord: Identifiable, Codable, Hashable {
         self.nurtureDevice = nurtureDevice
         self.nurtureApps = SubscribedApp.normalized(nurtureApps)
         self.offerEligibility = offerEligibility
+        self.appleRenewalDate = appleRenewalDate
     }
 
     init(from decoder: Decoder) throws {
@@ -432,6 +436,7 @@ struct AccountRecord: Identifiable, Codable, Hashable {
         self.nurtureDevice = (try? c.decodeIfPresent(String.self, forKey: .nurtureDevice)).flatMap { $0 }.flatMap(NurtureDevice.fromString)
         self.nurtureApps = SubscribedApp.decodeLenient(try? c.decodeIfPresent([String].self, forKey: .nurtureApps))
         self.offerEligibility = (try? c.decodeIfPresent(String.self, forKey: .offerEligibility)).flatMap { $0 }.map(EmailOfferEligibility.fromString) ?? .unset
+        self.appleRenewalDate = (try? c.decodeIfPresent(String.self, forKey: .appleRenewalDate)) ?? ""
     }
 
     /// 谷歌邮箱才有养号与订阅优惠资格
@@ -462,6 +467,11 @@ struct AccountRecord: Identifiable, Codable, Hashable {
         !effectiveTOTPSecret.isEmpty
     }
 
+    /// 卡片与筛选用的到期日：邮箱为会员到期，Apple ID 为下次续费日
+    var dueDateText: String {
+        type == .appleID ? appleRenewalDate : subscriptionExpiry
+    }
+
     var sanitized: AccountRecord {
         var copy = self
         if copy.type == .appleID {
@@ -477,7 +487,9 @@ struct AccountRecord: Identifiable, Codable, Hashable {
             copy.nurtureDevice = nil
             copy.nurtureApps = []
             copy.offerEligibility = .unset
+            copy.appleRenewalDate = copy.appleRenewalDate.trimmingCharacters(in: .whitespacesAndNewlines)
         } else {
+            copy.appleRenewalDate = ""
             copy.totpSecret = TOTPGenerator.normalizeBase32(copy.totpSecret)
             copy.cooldownEndAt = nil
             copy.subscribedApps = []

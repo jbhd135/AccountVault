@@ -14,6 +14,8 @@ struct ExcelImportResult {
     var hasFamilySheet = false
     /// 账号表是否带养号 / 优惠资格列（旧版本 App 写出的表格没有）
     var hasGoogleColumns = false
+    /// 账号表是否带 Apple ID 续费日期列（同上）
+    var hasAppleRenewalColumn = false
 }
 
 enum ExcelCodec {
@@ -25,13 +27,14 @@ enum ExcelCodec {
         "密保1(朋友)", "密保2(工作)", "密保3(父母)", "出生日期",
         "国家地区", "状态", "置顶", "标签", "备注", "72h开放时间",
         "订阅App", "剩余金额", "币种", "销售状态", "订阅方式", "会员类型", "订阅到期时间",
-        nurtureEndHeader, nurtureDeviceHeader, nurtureAppsHeader, offerHeader, recordIDHeader
+        nurtureEndHeader, nurtureDeviceHeader, nurtureAppsHeader, offerHeader, appleRenewalHeader, recordIDHeader
     ]
 
     static let nurtureEndHeader = "72h养号结束时间"
     static let nurtureDeviceHeader = "养号设备"
     static let nurtureAppsHeader = "养号App(空=跟随订阅)"
     static let offerHeader = "订阅优惠资格"
+    static let appleRenewalHeader = "AppleID续费日期"
     /// 养号列之前的列数，见 `accountFingerprint(cells:)`
     private static let legacyAccountColumnCount = 22
 
@@ -75,7 +78,8 @@ enum ExcelCodec {
             Cooldown72hHelper.formatStorageDate(clean.nurtureEndAt),
             clean.nurtureDevice?.rawValue ?? "",
             SubscribedApp.joined(clean.nurtureApps),
-            clean.offerEligibility == .unset ? "" : clean.offerEligibility.rawValue
+            clean.offerEligibility == .unset ? "" : clean.offerEligibility.rawValue,
+            clean.appleRenewalDate
         ]
     }
 
@@ -235,7 +239,7 @@ enum ExcelCodec {
 
         let accountSheetXML = buildWorksheetXML(
             rows: accountRows,
-            colWidths: [11, 30, 18, 38, 26, 16, 16, 16, 13, 11, 10, 8, 14, 22, 22, 30, 12, 8, 10, 10, 10, 14, 22, 10, 26, 14, 38],
+            colWidths: [11, 30, 18, 38, 26, 16, 16, 16, 13, 11, 10, 8, 14, 22, 22, 30, 12, 8, 10, 10, 10, 14, 22, 10, 26, 14, 16, 38],
             styleForRow: { rIdx in rIdx == 0 ? 1 : 0 }
         )
 
@@ -318,6 +322,7 @@ enum ExcelCodec {
             combined.hasAccountSheet = combined.hasAccountSheet || part.hasAccountSheet
             combined.hasFamilySheet = combined.hasFamilySheet || part.hasFamilySheet
             combined.hasGoogleColumns = combined.hasGoogleColumns || part.hasGoogleColumns
+            combined.hasAppleRenewalColumn = combined.hasAppleRenewalColumn || part.hasAppleRenewalColumn
         }
         return combined
     }
@@ -339,6 +344,7 @@ enum ExcelCodec {
             var result = parseStructuredAccountRows(header: trimmedHeader, dataRows: Array(nonEmpty.dropFirst()))
             result.hasAccountSheet = true
             result.hasGoogleColumns = trimmedHeader.contains(offerHeader)
+            result.hasAppleRenewalColumn = trimmedHeader.contains(appleRenewalHeader)
             return result
         }
 
@@ -516,7 +522,8 @@ enum ExcelCodec {
                 nurtureEndAt: Cooldown72hHelper.parseStorageDate(col(row, nurtureEndHeader)),
                 nurtureDevice: NurtureDevice.fromString(col(row, nurtureDeviceHeader)),
                 nurtureApps: SubscribedApp.parseList(col(row, nurtureAppsHeader)),
-                offerEligibility: EmailOfferEligibility.fromString(col(row, offerHeader))
+                offerEligibility: EmailOfferEligibility.fromString(col(row, offerHeader)),
+                appleRenewalDate: col(row, appleRenewalHeader)
             ).sanitized
 
             if let fileID = UUID(uuidString: col(row, recordIDHeader)) {

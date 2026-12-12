@@ -127,6 +127,18 @@ struct AccountDetailSheet: View {
 
                         if r.type == .appleID {
                             VStack(alignment: .leading, spacing: 8) {
+                                HStack(spacing: 8) {
+                                    Text("下次续费日期")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                    RenewableExpiryBadge(raw: r.appleRenewalDate) {
+                                        store.renewAppleAccount(id: r.id, months: 1)
+                                    }
+                                }
+
+                                Divider()
+
                                 HStack {
                                     Text("订阅的 App（点击可关联邮箱）")
                                         .font(.caption2)
@@ -404,6 +416,7 @@ struct AccountEditSheet: View {
     @State private var subscriptionMethod: EmailSubscriptionMethod
     @State private var membershipTier: EmailMembershipTier
     @State private var subscriptionExpiry: String
+    @State private var appleRenewalDate: String
     @State private var offerEligibility: EmailOfferEligibility
 
     init(existing: AccountRecord?) {
@@ -435,6 +448,7 @@ struct AccountEditSheet: View {
         _subscriptionMethod = State(initialValue: rec.subscriptionMethod)
         _membershipTier = State(initialValue: rec.membershipTier)
         _subscriptionExpiry = State(initialValue: rec.subscriptionExpiry)
+        _appleRenewalDate = State(initialValue: rec.appleRenewalDate)
         _offerEligibility = State(initialValue: rec.offerEligibility)
     }
 
@@ -551,6 +565,15 @@ struct AccountEditSheet: View {
                             .padding(.vertical, 4)
                     } header: {
                         Text("订阅的 App（可多选）")
+                    }
+
+                    Section {
+                        SubscriptionExpiryEditor(expiry: $appleRenewalDate, placeholder: "续费日期(如 2026/12/31 或 1231)")
+                            .padding(.vertical, 4)
+                    } header: {
+                        Text("下次续费日期")
+                    } footer: {
+                        Text("到期前 \(store.settings.appleIDLeadDays) 天和当天会提醒续费。已编入家庭组的，会与该组的订阅续费日同步。")
                     }
 
                     Section {
@@ -671,7 +694,8 @@ struct AccountEditSheet: View {
             nurtureEndAt: existing?.nurtureEndAt,
             nurtureDevice: existing?.nurtureDevice,
             nurtureApps: existing?.nurtureApps ?? [],
-            offerEligibility: offerEligibility
+            offerEligibility: offerEligibility,
+            appleRenewalDate: type == .appleID ? appleRenewalDate : ""
         ).sanitized
 
         store.saveAccount(record)

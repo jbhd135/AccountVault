@@ -68,6 +68,9 @@ enum FileSyncEngine {
                 merged.nurtureApps = local.nurtureApps
                 merged.offerEligibility = local.offerEligibility
             }
+            if !file.hasAppleRenewalColumn, merged.type == .appleID {
+                merged.appleRenewalDate = local.appleRenewalDate
+            }
             merged.updatedAt = now
             outcome.records[idx] = merged
             outcome.updatedFromFile += 1

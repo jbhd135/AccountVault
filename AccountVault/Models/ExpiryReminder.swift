@@ -2,7 +2,7 @@ import Foundation
 
 /// 临期提醒的来源类型
 enum ExpiryReminderKind: String, Hashable {
-    /// 家庭组订阅续费（Apple ID 自动续费，需要提前充值）
+    /// Apple ID 自动续费（家庭组订阅或账号库里单独的 Apple ID，需要提前充值）
     case appleIDRenewal
     /// 家庭组订阅续费（卡订阅自动扣款）
     case cardRenewal
@@ -105,6 +105,11 @@ enum ExpiryReminderEngine {
     ) -> [ExpiryReminderItem] {
         var items: [ExpiryReminderItem] = []
         var coveredEmailKeys = Set<String>()
+        // 同一 Apple ID 可能在多个家庭组里有不同续费日，所以按「邮箱 + 日期」去重
+        var coveredAppleRenewals = Set<String>()
+        func appleRenewalKey(_ email: String, _ date: Date) -> String {
+            "\(email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())|\(Calendar.current.startOfDay(for: date).timeIntervalSince1970)"
+        }
 
         func makeItem(
             id: String,
@@ -159,6 +164,7 @@ enum ExpiryReminderEngine {
                     balanceText: isCard ? nil : g.appleID.balanceDisplay
                 ) {
                     items.append(item)
+                    if !isCard { coveredAppleRenewals.insert(appleRenewalKey(g.appleID.email, item.date)) }
                 }
             }
 
@@ -213,6 +219,24 @@ enum ExpiryReminderEngine {
             ) {
                 items.append(item)
                 coveredEmailKeys.insert(key)
+            }
+        }
+
+        // 5. 账号库 Apple ID 续费日（家庭组里已有同一天的跳过）
+        for r in records where r.type == .appleID && !r.email.isEmpty {
+            var parts: [String] = []
+            if !r.region.isEmpty { parts.append(r.region) }
+            parts.append(r.subscribedApps.isEmpty ? "账号库" : SubscribedApp.joined(r.subscribedApps))
+            if let item = makeItem(
+                id: "apple_\(r.id.uuidString)",
+                kind: .appleIDRenewal,
+                email: r.email,
+                subtitle: parts.joined(separator: " · "),
+                raw: r.appleRenewalDate,
+                recordID: r.id,
+                balanceText: r.balanceDisplay
+            ), coveredAppleRenewals.insert(appleRenewalKey(r.email, item.date)).inserted {
+                items.append(item)
             }
         }
 
