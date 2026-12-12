@@ -1140,6 +1140,70 @@ final class AccountVaultTests: XCTestCase {
         XCTAssertEqual(manual.effectiveNurtureApps(subscriptions: subs), [.googleMaps])
     }
 
+    func testAppleRenewalDateStorageAndSheetSync() throws {
+        let past = Date(timeIntervalSince1970: 1_700_000_000)
+        let rec = AccountRecord(type: .appleID, email: "a@example.com", password: "PwdA", updatedAt: past, appleRenewalDate: "2026/12/20")
+        XCTAssertEqual(try JSONDecoder().decode(AccountRecord.self, from: JSONEncoder().encode(rec)).appleRenewalDate, "2026/12/20")
+        let legacy = try JSONDecoder().decode(AccountRecord.self, from: Data(#"{"type":"apple_id","email":"a@example.com","password":"p"}"#.utf8))
+        XCTAssertEqual(legacy.appleRenewalDate, "")
+        var email = rec
+        email.type = .email
+        XCTAssertEqual(email.sanitized.appleRenewalDate, "")
+
+        let xlsx = try ExcelCodec.importXLSX(data: ExcelCodec.exportXLSX(records: [rec], familyGroups: []))
+        XCTAssertEqual(xlsx.records.first?.appleRenewalDate, "2026/12/20")
+        XCTAssertEqual(xlsx.fileIDs, [rec.id])
+        XCTAssertEqual(xlsx.fingerprints[rec.id], ExcelCodec.accountFingerprint(rec))
+
+        // 1.6 版写的表（有优惠资格列、没有续费日期列）：改密码要同步，续费日要保留；新表里清空则要清空
+        func sync(_ sheet: String) throws -> AccountRecord? {
+            FileSyncEngine.reconcile(
+                localRecords: [rec], localGroups: [],
+                deletedRecordTombstones: [], deletedGroupTombstones: [],
+                file: try importCSV(sheet),
+                baseline: ExcelCodec.syncBaseline(records: [rec], familyGroups: [], format: .csv),
+                fileModifiedAt: past.addingTimeInterval(60)
+            ).records.first
+        }
+        let old = try sync("类型,账号邮箱,密码,订阅优惠资格,记录ID(勿改)\r\nApple ID,a@example.com,NewPwd,,\(rec.id.uuidString)\r\n")
+        XCTAssertEqual(old?.password, "NewPwd")
+        XCTAssertEqual(old?.appleRenewalDate, "2026/12/20")
+        let edited = try sync(csvText([rec]).replacingOccurrences(of: "2026/12/20", with: "2027/01/20"))
+        XCTAssertEqual(edited?.appleRenewalDate, "2027/01/20")
+        let cleared = try sync(csvText([rec]).replacingOccurrences(of: "2026/12/20", with: ""))
+        XCTAssertEqual(cleared?.appleRenewalDate, "")
+    }
+
+    func testVaultAppleIDRenewalReminder() {
+        let ref = Calendar.current.date(from: DateComponents(year: 2026, month: 12, day: 7))!
+        let solo = AccountRecord(type: .appleID, email: "solo@example.com", password: "", balanceAmount: "50", balanceCurrency: "₺", appleRenewalDate: "2026/12/10")
+        let grouped = AccountRecord(type: .appleID, email: "Apple@example.com", password: "", appleRenewalDate: "2026/12/12")
+        let unset = AccountRecord(type: .appleID, email: "unset@example.com", password: "")
+        let group = FamilyGroup(name: "组", renewalDate: "2026/12/12", subscriptionSource: .appleID, appleID: FamilyAppleID(email: "apple@example.com"))
+        func build(_ records: [AccountRecord]) -> [ExpiryReminderItem] {
+            ExpiryReminderEngine.buildItems(records: records, groups: [group], appleIDLeadDays: 3, emailLeadDays: 1, now: ref)
+        }
+        let items = build([solo, grouped, unset])
+        XCTAssertEqual(items.count, 2) // 与家庭组同一天的不重复，未设日期的不提醒
+        let item = items.first { $0.email == "solo@example.com" }
+        XCTAssertEqual(item?.kind, .appleIDRenewal)
+        XCTAssertEqual(item?.recordID, solo.id)
+        XCTAssertNil(item?.groupID)
+        XCTAssertEqual(item?.needsAction, true)
+        XCTAssertEqual(item?.balanceText, solo.balanceDisplay)
+
+        // 提前日和当天都有通知
+        let days = ExpiryReminderEngine.dailyDigests(items: items.filter { $0.recordID == solo.id }, now: ref).map(\.day)
+        let start = Calendar.current.startOfDay(for: ref)
+        XCTAssertTrue(days.contains(start))
+        XCTAssertTrue(days.contains(Calendar.current.date(byAdding: .day, value: 3, to: start)!))
+
+        // 日期和家庭组不同的单独提醒
+        var other = grouped
+        other.appleRenewalDate = "2026/12/25"
+        XCTAssertEqual(build([other]).count, 2)
+    }
+
     func testNurtureFileSyncRoundTripAndOldSheetKeepsValues() throws {
         let past = Date(timeIntervalSince1970: 1_700_000_000)
         let end = Date(timeIntervalSince1970: 1_800_000_000)

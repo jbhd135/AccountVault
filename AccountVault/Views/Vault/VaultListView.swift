@@ -91,6 +91,14 @@ struct VaultListView: View {
                 chips.append(("app:\(app.rawValue)", app.rawValue))
             }
         }
+        if store.records.contains(where: {
+            if typeFilter == .appleID && $0.type != .appleID { return false }
+            if typeFilter == .email && $0.type != .email { return false }
+            let st = ExpiryDateHelper.parse($0.dueDateText).status
+            return st == .expired || st == .soon
+        }) {
+            chips.append(("expiring:all", "即将到期"))
+        }
         if typeFilter != .appleID {
             for p in providers {
                 chips.append(("provider:\(p)", p))
@@ -106,13 +114,6 @@ struct VaultListView: View {
             }
             for offer in EmailOfferEligibility.allCases where offer != .unset && store.records.contains(where: { $0.isGoogleEmail && $0.offerEligibility == offer }) {
                 chips.append(("offer:\(offer.rawValue)", offer.rawValue))
-            }
-            if store.records.contains(where: {
-                guard $0.type == .email && !$0.subscriptionExpiry.isEmpty else { return false }
-                let st = ExpiryDateHelper.parse($0.subscriptionExpiry).status
-                return st == .expired || st == .soon
-            }) {
-                chips.append(("expiring:email", "即将到期"))
             }
             if typeFilter == .email {
                 for app in SubscribedApp.allCases where store.records.contains(where: { $0.type == .email && store.appSubscriptions(forEmail: $0.email).contains(where: { $0.app == app }) }) {
@@ -149,8 +150,7 @@ struct VaultListView: View {
                         case "method": if r.type != .email || r.subscriptionMethod.rawValue != parts[1] { return false }
                         case "offer": if !r.isGoogleEmail || r.offerEligibility.rawValue != parts[1] { return false }
                         case "expiring":
-                            if r.type != .email || r.subscriptionExpiry.isEmpty { return false }
-                            let st = ExpiryDateHelper.parse(r.subscriptionExpiry).status
+                            let st = ExpiryDateHelper.parse(r.dueDateText).status
                             if st != .expired && st != .soon { return false }
                         case "app":
                             if r.type == .appleID {
@@ -205,7 +205,7 @@ struct VaultListView: View {
         let extraText: String
         if r.type == .appleID {
             let linkedEmails = r.subscribedAppEmails.values.joined(separator: " ")
-            extraText = "\(SubscribedApp.joined(r.subscribedApps)) \(r.balanceAmount) \(linkedEmails)"
+            extraText = "\(SubscribedApp.joined(r.subscribedApps)) \(r.balanceAmount) \(r.appleRenewalDate) \(linkedEmails)"
         } else {
             let subs = store.appSubscriptions(forEmail: r.email)
             let subAppsText = subs.map { "\($0.app.rawValue) \($0.app.shortName) \($0.appleIDEmail)" }.joined(separator: " ")
@@ -522,8 +522,12 @@ struct VaultListView: View {
             onAdjustCooldown72h: { hours in
                 store.adjustAccountCooldown72h(accountID: record.id, byHours: hours)
             },
-            onRenewEmail: {
-                store.renewEmailAccount(id: record.id, months: 1)
+            onRenew: {
+                if record.type == .appleID {
+                    store.renewAppleAccount(id: record.id, months: 1)
+                } else {
+                    store.renewEmailAccount(id: record.id, months: 1)
+                }
             },
             onSelectOffer: { offer in
                 store.setOfferEligibility(accountID: record.id, offer)
@@ -780,7 +784,7 @@ private struct AccountCardView: View {
     let onStartResetCooldown72h: () -> Void
     let onClearCooldown72h: () -> Void
     let onAdjustCooldown72h: (Int) -> Void
-    let onRenewEmail: () -> Void
+    let onRenew: () -> Void
     let onSelectOffer: (EmailOfferEligibility) -> Void
     var onToggleSale: (() -> Void)? = nil
 
@@ -859,9 +863,14 @@ private struct AccountCardView: View {
                         } label: {
                             Label(record.cooldownEndAt == nil ? "开启 72h 限购倒计时" : "重置 72h 限购倒计时", systemImage: "timer")
                         }
+                        Button {
+                            onRenew()
+                        } label: {
+                            Label(record.appleRenewalDate.isEmpty ? "设续费日为 1 个月后" : "已续费，顺延 1 个月", systemImage: "calendar.badge.plus")
+                        }
                     } else {
                         Button {
-                            onRenewEmail()
+                            onRenew()
                         } label: {
                             Label("订阅续期 +1 月", systemImage: "calendar.badge.plus")
                         }
@@ -894,7 +903,17 @@ private struct AccountCardView: View {
                             .font(.system(.caption, design: .monospaced))
                             .foregroundStyle(.secondary)
                     } else if record.type == .email && !record.subscriptionExpiry.isEmpty {
-                        RenewableExpiryBadge(raw: record.subscriptionExpiry, onRenew: onRenewEmail)
+                        RenewableExpiryBadge(raw: record.subscriptionExpiry, onRenew: onRenew)
+                    }
+                }
+
+                if record.type == .appleID && !record.appleRenewalDate.isEmpty {
+                    HStack {
+                        Label("续费日", systemImage: "arrow.triangle.2.circlepath")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        RenewableExpiryBadge(raw: record.appleRenewalDate, onRenew: onRenew)
                     }
                 }
 

@@ -274,6 +274,7 @@ struct FamilyEditSheet: View {
                     balanceCurrency: a.balanceCurrency,
                     subscribedAppEmails: a.subscribedAppEmails
                 )
+                grp.renewalDate = a.appleRenewalDate
             }
             if let m = prefillMasterRecord {
                 grp.masterAccount = FamilyMasterAccount(
