@@ -663,3 +663,148 @@ struct SubscriptionExpiryEditor: View {
         .buttonStyle(.plain)
     }
 }
+
+/// 谷歌邮箱「订阅优惠资格」标签，点按弹出菜单选择
+struct OfferEligibilityPill: View {
+    let offer: EmailOfferEligibility
+    let onSelect: (EmailOfferEligibility) -> Void
+
+    private var tint: Color {
+        switch offer {
+        case .unset, .ineligible: return .secondary
+        case .oneMonth: return .teal
+        case .threeMonths: return .green
+        }
+    }
+
+    var body: some View {
+        Menu {
+            Picker("订阅优惠资格", selection: Binding(get: { offer }, set: onSelect)) {
+                ForEach(EmailOfferEligibility.allCases) { item in
+                    Text(item.rawValue).tag(item)
+                }
+            }
+        } label: {
+            HStack(spacing: 3) {
+                Image(systemName: offer == .ineligible ? "nosign" : "gift.fill")
+                    .font(.system(size: 9, weight: .semibold))
+                Text(offer == .unset ? "优惠资格" : offer.rawValue)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 7, weight: .bold))
+                    .opacity(0.7)
+            }
+            .font(.caption2.weight(.semibold))
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(tint.opacity(0.14))
+            .foregroundStyle(tint)
+            .clipShape(Capsule())
+            .fixedSize(horizontal: true, vertical: false)
+        }
+        .accessibilityLabel("订阅优惠资格：\(offer.rawValue)")
+    }
+}
+
+/// 谷歌邮箱养号区：72h 倒计时 + 设备单选 + 养号 App（默认跟随订阅 App）
+struct NurtureSection: View {
+    @EnvironmentObject private var store: VaultStore
+    let record: AccountRecord
+    let subscriptions: [EmailAppSubscription]
+
+    private var apps: [SubscribedApp] {
+        record.effectiveNurtureApps(subscriptions: subscriptions)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 5) {
+                Image(systemName: "iphone")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel("养号设备")
+                ForEach(NurtureDevice.allCases) { device in
+                    deviceChip(device)
+                }
+                Spacer(minLength: 4)
+                appMenu
+            }
+
+            AppleCooldown72hBar(
+                endAt: record.nurtureEndAt,
+                wording: .nurture,
+                onStartOrReset: { store.startOrResetNurture72h(accountID: record.id) },
+                onClear: { store.clearNurture72h(accountID: record.id) },
+                onAdjust: { h in store.adjustNurture72h(accountID: record.id, byHours: h) }
+            )
+        }
+    }
+
+    private func deviceChip(_ device: NurtureDevice) -> some View {
+        let isSelected = record.nurtureDevice == device
+        return Button {
+            store.setNurtureDevice(accountID: record.id, device: isSelected ? nil : device)
+        } label: {
+            Text(device.rawValue)
+                .font(.caption2.weight(isSelected ? .bold : .medium))
+                .lineLimit(1)
+                .fixedSize()
+                .frame(minWidth: 20)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(isSelected ? Color.accentColor.opacity(0.16) : Color(.tertiarySystemGroupedBackground))
+                .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                .clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("iPhone \(device.rawValue)")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    private var appMenu: some View {
+        Menu {
+            Button {
+                store.setNurtureApps(accountID: record.id, apps: [])
+            } label: {
+                Label("跟随订阅 App", systemImage: record.nurtureApps.isEmpty ? "checkmark" : "arrow.triangle.2.circlepath")
+            }
+            Section("手动指定") {
+                ForEach(SubscribedApp.allCases) { app in
+                    Button {
+                        toggle(app)
+                    } label: {
+                        Label(app.rawValue, systemImage: apps.contains(app) ? "checkmark" : app.symbolName)
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 3) {
+                if apps.isEmpty {
+                    Text("养号 App")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(apps.prefix(3)) { app in
+                        SubscribedAppIconView(app: app, size: 20, cornerRadius: 5)
+                    }
+                    if apps.count > 3 {
+                        Text("+\(apps.count - 3)")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8, weight: .bold))
+                    .foregroundStyle(.tertiary)
+            }
+            .contentShape(Rectangle())
+        }
+        .accessibilityLabel("养号 App：\(apps.isEmpty ? "未设置" : SubscribedApp.joined(apps))")
+    }
+
+    /// 从当前显示的 App（可能来自订阅）开始增减，之后改为手动指定
+    private func toggle(_ app: SubscribedApp) {
+        var next = apps
+        if let idx = next.firstIndex(of: app) { next.remove(at: idx) } else { next.append(app) }
+        store.setNurtureApps(accountID: record.id, apps: next)
+    }
+}

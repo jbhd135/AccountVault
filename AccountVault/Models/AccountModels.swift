@@ -218,6 +218,49 @@ enum EmailMembershipTier: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+/// 谷歌邮箱的订阅优惠资格
+enum EmailOfferEligibility: String, Codable, CaseIterable, Identifiable {
+    case unset = "未设置"
+    case oneMonth = "1个月优惠"
+    case threeMonths = "3个月优惠"
+    case ineligible = "无优惠资格"
+
+    var id: String { rawValue }
+
+    /// 宽松匹配表格里手填的写法（"1个月"、"3 个月优惠"、"无资格"）
+    static func fromString(_ raw: String) -> EmailOfferEligibility {
+        let key = raw.replacingOccurrences(of: " ", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if let exact = Self(rawValue: key) { return exact }
+        if key.hasPrefix("1个月") || key.hasPrefix("一个月") { return .oneMonth }
+        if key.hasPrefix("3个月") || key.hasPrefix("三个月") { return .threeMonths }
+        if key.hasPrefix("无") || key.hasPrefix("没有") { return .ineligible }
+        return .unset
+    }
+}
+
+/// 谷歌邮箱养号所用的设备
+enum NurtureDevice: String, Codable, CaseIterable, Identifiable {
+    case iPhone13Pro = "13 Pro"
+    case iPhone17Pro = "17 Pro"
+    case iPhone8 = "8"
+
+    var id: String { rawValue }
+
+    /// 宽松匹配表格里手填的写法（"iPhone 13pro"、"17PRO"、"8.0"）
+    static func fromString(_ raw: String) -> NurtureDevice? {
+        let key = raw.lowercased()
+            .replacingOccurrences(of: "iphone", with: "")
+            .replacingOccurrences(of: " ", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        switch key {
+        case "13pro": return .iPhone13Pro
+        case "17pro": return .iPhone17Pro
+        case "8", "8.0": return .iPhone8
+        default: return nil
+        }
+    }
+}
+
 enum FamilyPlanType: String, Codable, CaseIterable, Identifiable {
     case fiveX = "5x"
     case twentyX = "20x"
@@ -288,6 +331,14 @@ struct AccountRecord: Identifiable, Codable, Hashable {
     var subscriptionExpiry: String = ""
     /// Apple ID：已订阅 App 关联的邮箱映射（Key 为 SubscribedApp.rawValue）
     var subscribedAppEmails: [String: String] = [:]
+    /// 谷歌邮箱：72 小时养号结束时间
+    var nurtureEndAt: Date? = nil
+    /// 谷歌邮箱：养号设备
+    var nurtureDevice: NurtureDevice? = nil
+    /// 谷歌邮箱：手动指定的养号 App；为空表示自动跟随该邮箱已关联的订阅 App
+    var nurtureApps: [SubscribedApp] = []
+    /// 谷歌邮箱：订阅优惠资格
+    var offerEligibility: EmailOfferEligibility = .unset
 
     init(
         id: UUID = UUID(),
@@ -312,7 +363,11 @@ struct AccountRecord: Identifiable, Codable, Hashable {
         subscriptionMethod: EmailSubscriptionMethod = .unset,
         membershipTier: EmailMembershipTier = .none,
         subscriptionExpiry: String = "",
-        subscribedAppEmails: [String: String] = [:]
+        subscribedAppEmails: [String: String] = [:],
+        nurtureEndAt: Date? = nil,
+        nurtureDevice: NurtureDevice? = nil,
+        nurtureApps: [SubscribedApp] = [],
+        offerEligibility: EmailOfferEligibility = .unset
     ) {
         self.id = id
         self.type = type
@@ -338,6 +393,10 @@ struct AccountRecord: Identifiable, Codable, Hashable {
         self.membershipTier = membershipTier
         self.subscriptionExpiry = subscriptionExpiry
         self.subscribedAppEmails = SubscribedApp.sanitizeEmailMap(subscribedAppEmails, allowedApps: orderedApps)
+        self.nurtureEndAt = nurtureEndAt
+        self.nurtureDevice = nurtureDevice
+        self.nurtureApps = SubscribedApp.normalized(nurtureApps)
+        self.offerEligibility = offerEligibility
     }
 
     init(from decoder: Decoder) throws {
@@ -369,6 +428,20 @@ struct AccountRecord: Identifiable, Codable, Hashable {
             try? c.decodeIfPresent([String: String].self, forKey: .subscribedAppEmails),
             allowedApps: self.subscribedApps
         )
+        self.nurtureEndAt = (try? c.decodeIfPresent(Date.self, forKey: .nurtureEndAt)) ?? nil
+        self.nurtureDevice = (try? c.decodeIfPresent(String.self, forKey: .nurtureDevice)).flatMap { $0 }.flatMap(NurtureDevice.fromString)
+        self.nurtureApps = SubscribedApp.decodeLenient(try? c.decodeIfPresent([String].self, forKey: .nurtureApps))
+        self.offerEligibility = (try? c.decodeIfPresent(String.self, forKey: .offerEligibility)).flatMap { $0 }.map(EmailOfferEligibility.fromString) ?? .unset
+    }
+
+    /// 谷歌邮箱才有养号与订阅优惠资格
+    var isGoogleEmail: Bool {
+        type == .email && RegionHelper.emailProvider(for: email) == "Gmail"
+    }
+
+    /// 实际显示的养号 App：手动指定优先，否则跟随订阅 App
+    func effectiveNurtureApps(subscriptions: [EmailAppSubscription]) -> [SubscribedApp] {
+        nurtureApps.isEmpty ? SubscribedApp.normalized(subscriptions.map(\.app)) : nurtureApps
     }
 
     /// Apple ID 剩余金额展示文本（如 "₺125.50"），未填写返回 nil
@@ -400,6 +473,10 @@ struct AccountRecord: Identifiable, Codable, Hashable {
             copy.subscriptionMethod = .unset
             copy.membershipTier = .none
             copy.subscriptionExpiry = ""
+            copy.nurtureEndAt = nil
+            copy.nurtureDevice = nil
+            copy.nurtureApps = []
+            copy.offerEligibility = .unset
         } else {
             copy.totpSecret = TOTPGenerator.normalizeBase32(copy.totpSecret)
             copy.cooldownEndAt = nil

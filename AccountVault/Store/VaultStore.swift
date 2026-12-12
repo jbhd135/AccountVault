@@ -1041,6 +1041,12 @@ final class VaultStore: ObservableObject {
                     if clean.notes.isEmpty {
                         clean.notes = records[existingIdx].notes
                     }
+                    if clean.type == .email {
+                        if clean.nurtureEndAt == nil { clean.nurtureEndAt = records[existingIdx].nurtureEndAt }
+                        if clean.nurtureDevice == nil { clean.nurtureDevice = records[existingIdx].nurtureDevice }
+                        if clean.nurtureApps.isEmpty { clean.nurtureApps = records[existingIdx].nurtureApps }
+                        if clean.offerEligibility == .unset { clean.offerEligibility = records[existingIdx].offerEligibility }
+                    }
                     if clean.type == .appleID {
                         if clean.cooldownEndAt == nil {
                             clean.cooldownEndAt = records[existingIdx].cooldownEndAt
@@ -1422,6 +1428,57 @@ final class VaultStore: ObservableObject {
         } else {
             let sign = hours > 0 ? "+" : ""
             showToast("倒计时已调整 \(sign)\(hours)h · \(info.unlockTimeText) 开放")
+        }
+    }
+
+    // MARK: - 谷歌邮箱 72h 养号与订阅优惠资格
+
+    private func updateGoogleEmail(accountID: UUID, toast: String, _ change: (inout AccountRecord) -> Void) {
+        guard let idx = records.firstIndex(where: { $0.id == accountID }),
+              records[idx].isGoogleEmail else { return }
+        change(&records[idx])
+        records[idx].updatedAt = Date()
+        persist()
+        showToast(toast)
+    }
+
+    func startOrResetNurture72h(accountID: UUID) {
+        let wasActive = records.first { $0.id == accountID }?.nurtureEndAt != nil
+        let target = Cooldown72hHelper.newTargetDate()
+        let info = Cooldown72hHelper.evaluate(endAt: target)
+        updateGoogleEmail(accountID: accountID, toast: "\(wasActive ? "已重置" : "已开始") 72h 养号（\(info.unlockTimeText) 完成）") {
+            $0.nurtureEndAt = target
+        }
+    }
+
+    func clearNurture72h(accountID: UUID) {
+        updateGoogleEmail(accountID: accountID, toast: "已清除养号倒计时") { $0.nurtureEndAt = nil }
+    }
+
+    func adjustNurture72h(accountID: UUID, byHours hours: Int) {
+        guard let current = records.first(where: { $0.id == accountID }) else { return }
+        let target = Cooldown72hHelper.adjusted(endAt: current.nurtureEndAt, byHours: hours)
+        let info = Cooldown72hHelper.evaluate(endAt: target)
+        updateGoogleEmail(accountID: accountID, toast: "养号已调整 \(hours > 0 ? "+" : "")\(hours)h · \(info.unlockTimeText) 完成") {
+            $0.nurtureEndAt = target
+        }
+    }
+
+    func setNurtureDevice(accountID: UUID, device: NurtureDevice?) {
+        updateGoogleEmail(accountID: accountID, toast: device.map { "养号设备：\($0.rawValue)" } ?? "已取消养号设备") {
+            $0.nurtureDevice = device
+        }
+    }
+
+    func setOfferEligibility(accountID: UUID, _ offer: EmailOfferEligibility) {
+        updateGoogleEmail(accountID: accountID, toast: "订阅资格：\(offer.rawValue)") { $0.offerEligibility = offer }
+    }
+
+    /// 传空数组恢复为自动跟随订阅 App
+    func setNurtureApps(accountID: UUID, apps: [SubscribedApp]) {
+        let clean = SubscribedApp.normalized(apps)
+        updateGoogleEmail(accountID: accountID, toast: clean.isEmpty ? "养号 App 已跟随订阅" : "养号 App：\(SubscribedApp.joined(clean))") {
+            $0.nurtureApps = clean
         }
     }
 

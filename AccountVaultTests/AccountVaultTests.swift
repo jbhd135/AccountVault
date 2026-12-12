@@ -1098,4 +1098,100 @@ final class AccountVaultTests: XCTestCase {
         XCTAssertEqual(note?.record.password, "Pa1234ss")
         XCTAssertEqual(note?.unrecognizedTokens, ["客户小王"])
     }
+
+    // MARK: - 谷歌邮箱养号
+
+    func testNurtureFieldsPersistAndFollowSubscriptions() throws {
+        let end = Date(timeIntervalSince1970: 1_800_000_000)
+        let rec = AccountRecord(
+            type: .email, email: "n@gmail.com", password: "p",
+            nurtureEndAt: end, nurtureDevice: .iPhone17Pro
+        )
+        let back = try JSONDecoder().decode(AccountRecord.self, from: JSONEncoder().encode(rec))
+        XCTAssertEqual(back.nurtureEndAt, end)
+        XCTAssertEqual(back.nurtureDevice, .iPhone17Pro)
+
+        // 旧数据没有这些字段、或设备值无法识别时不影响解码
+        let legacy = try JSONDecoder().decode(
+            AccountRecord.self,
+            from: Data(#"{"type":"email","email":"o@gmail.com","password":"p","nurtureDevice":"未知"}"#.utf8)
+        )
+        XCTAssertNil(legacy.nurtureEndAt)
+        XCTAssertNil(legacy.nurtureDevice)
+        XCTAssertEqual(legacy.nurtureApps, [])
+
+        // 只有谷歌邮箱支持；转成 Apple ID 会清空
+        XCTAssertTrue(rec.isGoogleEmail)
+        XCTAssertFalse(AccountRecord(type: .email, email: "n@qq.com", password: "").isGoogleEmail)
+        var apple = rec
+        apple.type = .appleID
+        XCTAssertNil(apple.sanitized.nurtureEndAt)
+        XCTAssertNil(apple.sanitized.nurtureDevice)
+
+        // App 默认跟随订阅，手动指定后以手动为准
+        let source = AccountRecord(
+            type: .appleID, email: "id@example.com", password: "",
+            subscribedApps: [.gemini, .googleOne], subscribedAppEmails: ["Gemini": "N@gmail.com"]
+        )
+        let subs = FamilyHierarchyIndex.buildEmailAppSubscriptions(records: [source], groups: [])["n@gmail.com"] ?? []
+        XCTAssertEqual(rec.effectiveNurtureApps(subscriptions: subs), [.gemini])
+        var manual = rec
+        manual.nurtureApps = [.googleMaps]
+        XCTAssertEqual(manual.effectiveNurtureApps(subscriptions: subs), [.googleMaps])
+    }
+
+    func testNurtureFileSyncRoundTripAndOldSheetKeepsValues() throws {
+        let past = Date(timeIntervalSince1970: 1_700_000_000)
+        let end = Date(timeIntervalSince1970: 1_800_000_000)
+        let rec = AccountRecord(
+            type: .email, email: "n@gmail.com", password: "PwdN", updatedAt: past,
+            nurtureEndAt: end, nurtureDevice: .iPhone8, nurtureApps: [.gemini, .googleMaps],
+            offerEligibility: .threeMonths
+        )
+        let csv = try importCSV(csvText([rec]))
+        XCTAssertEqual(csv.records.first?.nurtureEndAt, end)
+        XCTAssertEqual(csv.records.first?.nurtureDevice, .iPhone8)
+        XCTAssertEqual(csv.records.first?.nurtureApps, [.googleMaps, .gemini])
+        XCTAssertEqual(csv.fingerprints[rec.id], ExcelCodec.accountFingerprint(rec))
+        let xlsx = try ExcelCodec.importXLSX(data: ExcelCodec.exportXLSX(records: [rec], familyGroups: []))
+        XCTAssertEqual(xlsx.records.first?.nurtureDevice, .iPhone8)
+        XCTAssertEqual(xlsx.records.first?.offerEligibility, .threeMonths)
+        XCTAssertTrue(xlsx.hasGoogleColumns)
+
+        // 未养号的记录指纹与旧版（22 列）一致，升级后不会误报冲突
+        let plain = AccountRecord(type: .email, email: "p@gmail.com", password: "x")
+        let cells = ExcelCodec.accountRowCells(plain)
+        XCTAssertEqual(ExcelCodec.accountFingerprint(plain), ExcelCodec.accountFingerprint(cells: Array(cells.prefix(22))))
+
+        // 旧版 App 写的表没有养号列：改密码要同步过来，养号信息要保留
+        let oldSheet = "类型,账号邮箱,密码,记录ID(勿改)\r\n邮箱,n@gmail.com,NewPwd,\(rec.id.uuidString)\r\n"
+        let outcome = FileSyncEngine.reconcile(
+            localRecords: [rec], localGroups: [],
+            deletedRecordTombstones: [], deletedGroupTombstones: [],
+            file: try importCSV(oldSheet),
+            baseline: ExcelCodec.syncBaseline(records: [rec], familyGroups: [], format: .csv),
+            fileModifiedAt: past.addingTimeInterval(60)
+        )
+        XCTAssertEqual(outcome.records.first?.password, "NewPwd")
+        XCTAssertEqual(outcome.records.first?.nurtureEndAt, end)
+        XCTAssertEqual(outcome.records.first?.nurtureDevice, .iPhone8)
+        XCTAssertEqual(outcome.records.first?.offerEligibility, .threeMonths)
+    }
+
+    func testOfferEligibilityParsingAndCompatibility() throws {
+        XCTAssertEqual(EmailOfferEligibility.fromString("1个月优惠"), .oneMonth)
+        XCTAssertEqual(EmailOfferEligibility.fromString("3 个月"), .threeMonths)
+        XCTAssertEqual(EmailOfferEligibility.fromString("无资格"), .ineligible)
+        XCTAssertEqual(EmailOfferEligibility.fromString(""), .unset)
+
+        let rec = AccountRecord(type: .email, email: "n@gmail.com", password: "p", offerEligibility: .ineligible)
+        let back = try JSONDecoder().decode(AccountRecord.self, from: JSONEncoder().encode(rec))
+        XCTAssertEqual(back.offerEligibility, .ineligible)
+        let legacy = try JSONDecoder().decode(AccountRecord.self, from: Data(#"{"type":"email","email":"o@gmail.com"}"#.utf8))
+        XCTAssertEqual(legacy.offerEligibility, .unset)
+
+        var apple = rec
+        apple.type = .appleID
+        XCTAssertEqual(apple.sanitized.offerEligibility, .unset)
+    }
 }

@@ -104,6 +104,9 @@ struct VaultListView: View {
             for method in EmailSubscriptionMethod.allCases where method != .unset && store.records.contains(where: { $0.type == .email && $0.subscriptionMethod == method }) {
                 chips.append(("method:\(method.rawValue)", method.rawValue))
             }
+            for offer in EmailOfferEligibility.allCases where offer != .unset && store.records.contains(where: { $0.isGoogleEmail && $0.offerEligibility == offer }) {
+                chips.append(("offer:\(offer.rawValue)", offer.rawValue))
+            }
             if store.records.contains(where: {
                 guard $0.type == .email && !$0.subscriptionExpiry.isEmpty else { return false }
                 let st = ExpiryDateHelper.parse($0.subscriptionExpiry).status
@@ -144,6 +147,7 @@ struct VaultListView: View {
                         case "sale": if r.type != .email || r.saleStatus.rawValue != parts[1] { return false }
                         case "tier": if r.type != .email || r.membershipTier.rawValue != parts[1] { return false }
                         case "method": if r.type != .email || r.subscriptionMethod.rawValue != parts[1] { return false }
+                        case "offer": if !r.isGoogleEmail || r.offerEligibility.rawValue != parts[1] { return false }
                         case "expiring":
                             if r.type != .email || r.subscriptionExpiry.isEmpty { return false }
                             let st = ExpiryDateHelper.parse(r.subscriptionExpiry).status
@@ -513,6 +517,9 @@ struct VaultListView: View {
             onRenewEmail: {
                 store.renewEmailAccount(id: record.id, months: 1)
             },
+            onSelectOffer: { offer in
+                store.setOfferEligibility(accountID: record.id, offer)
+            },
             onToggleSale: {
                 store.toggleSaleStatus(accountID: record.id)
             }
@@ -766,6 +773,7 @@ private struct AccountCardView: View {
     let onClearCooldown72h: () -> Void
     let onAdjustCooldown72h: (Int) -> Void
     let onRenewEmail: () -> Void
+    let onSelectOffer: (EmailOfferEligibility) -> Void
     var onToggleSale: (() -> Void)? = nil
 
     private func masked(_ s: String) -> String {
@@ -806,6 +814,10 @@ private struct AccountCardView: View {
 
                         if record.type == .email {
                             EmailSalePills(sale: record.saleStatus, method: record.subscriptionMethod, tier: record.membershipTier, onToggleSale: onToggleSale)
+                        }
+
+                        if record.isGoogleEmail {
+                            OfferEligibilityPill(offer: record.offerEligibility) { onSelectOffer($0) }
                         }
                     }
                 }
@@ -995,6 +1007,11 @@ private struct AccountCardView: View {
                     onClear: onClearCooldown72h,
                     onAdjust: onAdjustCooldown72h
                 )
+            }
+
+            // 谷歌邮箱 72h 养号
+            if record.isGoogleEmail {
+                NurtureSection(record: record, subscriptions: emailSubscriptions)
             }
 
             // Live 2FA Strip

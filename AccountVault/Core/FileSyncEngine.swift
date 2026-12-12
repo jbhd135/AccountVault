@@ -59,7 +59,15 @@ enum FileSyncEngine {
 
         func applyFileRecord(_ incoming: AccountRecord, at idx: Int) {
             var merged = incoming.sanitized
-            merged.id = outcome.records[idx].id
+            let local = outcome.records[idx]
+            merged.id = local.id
+            if !file.hasGoogleColumns, merged.type == .email {
+                // 旧版本写出的表格没有养号 / 优惠资格列，不能当成「被清空」
+                merged.nurtureEndAt = local.nurtureEndAt
+                merged.nurtureDevice = local.nurtureDevice
+                merged.nurtureApps = local.nurtureApps
+                merged.offerEligibility = local.offerEligibility
+            }
             merged.updatedAt = now
             outcome.records[idx] = merged
             outcome.updatedFromFile += 1

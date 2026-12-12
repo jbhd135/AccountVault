@@ -89,6 +89,14 @@ struct AccountDetailSheet: View {
                             )
                         }
 
+                        // 谷歌邮箱 72h 养号
+                        if r.isGoogleEmail {
+                            NurtureSection(record: r, subscriptions: store.appSubscriptions(forEmail: r.email))
+                                .padding(12)
+                                .background(Color(.secondarySystemGroupedBackground))
+                                .clipShape(RoundedRectangle(cornerRadius: 12))
+                        }
+
                         // Apple ID Security Questions
                         if r.type == .appleID && !r.securityQuestions.isEmpty {
                             VStack(alignment: .leading, spacing: 8) {
@@ -166,6 +174,19 @@ struct AccountDetailSheet: View {
                                     Spacer()
                                     RenewableExpiryBadge(raw: r.subscriptionExpiry) {
                                         store.renewEmailAccount(id: r.id, months: 1)
+                                    }
+                                }
+
+                                if r.isGoogleEmail {
+                                    Divider()
+                                    HStack(spacing: 8) {
+                                        Text("订阅优惠资格")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                        Spacer()
+                                        OfferEligibilityPill(offer: r.offerEligibility) { offer in
+                                            store.setOfferEligibility(accountID: r.id, offer)
+                                        }
                                     }
                                 }
 
@@ -383,6 +404,7 @@ struct AccountEditSheet: View {
     @State private var subscriptionMethod: EmailSubscriptionMethod
     @State private var membershipTier: EmailMembershipTier
     @State private var subscriptionExpiry: String
+    @State private var offerEligibility: EmailOfferEligibility
 
     init(existing: AccountRecord?) {
         self.existing = existing
@@ -413,6 +435,7 @@ struct AccountEditSheet: View {
         _subscriptionMethod = State(initialValue: rec.subscriptionMethod)
         _membershipTier = State(initialValue: rec.membershipTier)
         _subscriptionExpiry = State(initialValue: rec.subscriptionExpiry)
+        _offerEligibility = State(initialValue: rec.offerEligibility)
     }
 
     var body: some View {
@@ -506,6 +529,14 @@ struct AccountEditSheet: View {
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                             SubscriptionExpiryEditor(expiry: $subscriptionExpiry)
+                        }
+
+                        if RegionHelper.emailProvider(for: email) == "Gmail" {
+                            Picker("订阅优惠资格", selection: $offerEligibility) {
+                                ForEach(EmailOfferEligibility.allCases) { offer in
+                                    Text(offer.rawValue).tag(offer)
+                                }
+                            }
                         }
                     }
                 } else {
@@ -636,7 +667,11 @@ struct AccountEditSheet: View {
             subscriptionMethod: type == .email ? subscriptionMethod : .unset,
             membershipTier: type == .email ? membershipTier : .none,
             subscriptionExpiry: type == .email ? subscriptionExpiry : "",
-            subscribedAppEmails: type == .appleID ? (existing?.subscribedAppEmails ?? [:]) : [:]
+            subscribedAppEmails: type == .appleID ? (existing?.subscribedAppEmails ?? [:]) : [:],
+            nurtureEndAt: existing?.nurtureEndAt,
+            nurtureDevice: existing?.nurtureDevice,
+            nurtureApps: existing?.nurtureApps ?? [],
+            offerEligibility: offerEligibility
         ).sanitized
 
         store.saveAccount(record)
