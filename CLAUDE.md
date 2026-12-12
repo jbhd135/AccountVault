@@ -28,6 +28,7 @@ xcodebuild test -project AccountVault.xcodeproj -scheme AccountVault \
 - 所有测试都在 `AccountVaultTests/AccountVaultTests.swift` 一个 `XCTestCase` 里，用 `@testable import AccountVault` 直接测 `Core/` 与 `Models/` 里的纯函数（解析、TOTP、xlsx 往返、合并、文件同步对账等），不测 `VaultStore` 和 UI。
 - CI（`.github/workflows/build-ipa.yml`）：push 到 `main`/`master` 或 `v*` tag 时运行 → `xcodegen generate` 后执行 `git diff --exit-code AccountVault/Info.plist`（**XcodeGen 不得改动已提交的 Info.plist**）→ 可选用 secrets 把 `SUPABASE_URL` / `SUPABASE_ANON_KEY` 注入 Info.plist → 测试 → 未签名 archive → 校验 Info.plist 必需键 → 打包 ipa；tag 构建会创建 GitHub Release。
 - 发布新版本：在 `project.yml` 中提升 `MARKETING_VERSION` 和 `CURRENT_PROJECT_VERSION`。
+- ipa 文件名必须注明版本：CI 产物为 `AccountVault-v<版本>-build<构建号>[-<提交短哈希>]-unsigned.ipa`（tag 构建不带哈希）。
 
 ## 架构
 
