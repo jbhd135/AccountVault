@@ -1174,6 +1174,83 @@ final class AccountVaultTests: XCTestCase {
         XCTAssertEqual(cleared?.appleRenewalDate, "")
     }
 
+    private func appleGroup(_ name: String, _ apple: FamilyAppleID) -> FamilyGroup {
+        FamilyGroup(name: name, subscriptionSource: .appleID, appleID: apple)
+    }
+
+    func testAppleIDEditsPropagateBetweenVaultAndFamilies() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let rec = AccountRecord(type: .appleID, email: "A@example.com", password: "p1", birthday: "1990/1/1", region: "土耳其", notes: "来自家庭组「一」")
+        let apple = FamilyAppleID(email: "a@example.com", password: "p1", birthday: "1990/01/01", region: "土耳其")
+        let base = ([rec], [appleGroup("一", apple), appleGroup("二", apple), appleGroup("别的", FamilyAppleID(email: "b@example.com", password: "x"))])
+
+        // 账号库改 → 所有同一 Apple ID 的家庭组跟着改，别的组不动
+        var records = base.0, groups = base.1
+        records[0].password = "p2"
+        records[0].birthday = ""
+        records[0].cooldownEndAt = now.addingTimeInterval(3600)
+        var result = AppleIDSync.propagate(records: &records, groups: &groups, previousRecords: base.0, previousGroups: base.1, now: now)
+        XCTAssertEqual(result.changedGroupIDs, [groups[0].id, groups[1].id])
+        XCTAssertEqual(groups[0].appleID.password, "p2")
+        XCTAssertEqual(groups[1].appleID.password, "p2")
+        XCTAssertEqual(groups[1].appleID.birthday, "") // 主动清空也同步
+        XCTAssertEqual(groups[1].appleID.cooldownEndAt, records[0].cooldownEndAt)
+        XCTAssertEqual(groups[1].updatedAt, now)
+        XCTAssertEqual(groups[2], base.1[2])
+
+        // 家庭组改 → 账号库和另一组跟着改
+        let before = (records, groups)
+        groups[1].appleID.region = "印度"
+        groups[1].appleID.notes = "新备注"
+        groups[1].appleID.balanceAmount = "50"
+        groups[1].appleID.cooldownEndAt = nil
+        AppleIDSync.propagate(records: &records, groups: &groups, previousRecords: before.0, previousGroups: before.1, now: now)
+        XCTAssertEqual(records[0].region, "印度")
+        XCTAssertEqual(records[0].notes, "新备注")
+        XCTAssertEqual(records[0].balanceAmount, "50")
+        XCTAssertNil(records[0].cooldownEndAt)
+        XCTAssertEqual(groups[0].appleID.region, "印度")
+
+        // 没有改动时不再产生修改
+        let settled = (records, groups)
+        result = AppleIDSync.propagate(records: &records, groups: &groups, previousRecords: records, previousGroups: groups, now: now)
+        XCTAssertTrue(result.isEmpty)
+        XCTAssertEqual(records, settled.0)
+        XCTAssertEqual(groups, settled.1)
+    }
+
+    func testAppleIDExistingConflictsAreKeptUntilResolved() {
+        var records = [AccountRecord(type: .appleID, email: "a@example.com", password: "p", birthday: "1970/10/29")]
+        var groups = [
+            appleGroup("一", FamilyAppleID(email: "a@example.com", password: "p", birthday: "1993/03/03", region: "土耳其")),
+            appleGroup("二", FamilyAppleID(email: "a@example.com", birthday: "1993/3/3"))
+        ]
+        // 空白互补，不一致的不擅自覆盖；改别的字段也不影响它
+        let before = (records, groups)
+        records[0].password = "p2"
+        AppleIDSync.propagate(records: &records, groups: &groups, previousRecords: before.0, previousGroups: before.1)
+        XCTAssertEqual(records[0].region, "土耳其")
+        XCTAssertEqual(groups[1].appleID.password, "p2")
+        XCTAssertEqual(records[0].birthday, "1970/10/29")
+        XCTAssertEqual(groups[0].appleID.birthday, "1993/03/03")
+
+        let conflicts = AppleIDSync.conflicts(records: records, groups: groups)["a@example.com"] ?? []
+        XCTAssertEqual(conflicts.map(\.field), [.birthday])
+        XCTAssertEqual(conflicts.first?.options.map(\.sources), [["账号库"], ["一", "二"]])
+
+        AppleIDSync.resolve(field: .birthday, sourceID: groups[0].id, records: &records, groups: &groups)
+        XCTAssertEqual(records[0].birthday, "1993/03/03")
+        XCTAssertTrue(AppleIDSync.conflicts(records: records, groups: groups).isEmpty)
+
+        // 新建的家庭组内容不同时，不覆盖账号库
+        let previous = (records, groups)
+        groups.append(appleGroup("新", FamilyAppleID(email: "a@example.com", password: "other")))
+        AppleIDSync.propagate(records: &records, groups: &groups, previousRecords: previous.0, previousGroups: previous.1)
+        XCTAssertEqual(records[0].password, "p2")
+        XCTAssertEqual(groups[2].appleID.password, "other")
+        XCTAssertEqual(groups[2].appleID.birthday, "1993/03/03")
+    }
+
     func testVaultAppleIDRenewalReminder() {
         let ref = Calendar.current.date(from: DateComponents(year: 2026, month: 12, day: 7))!
         let solo = AccountRecord(type: .appleID, email: "solo@example.com", password: "", balanceAmount: "50", balanceCurrency: "₺", appleRenewalDate: "2026/12/10")

@@ -99,6 +99,10 @@ struct VaultListView: View {
         }) {
             chips.append(("expiring:all", "即将到期"))
         }
+        if typeFilter != .email {
+            let count = store.records.filter { $0.type == .appleID && !store.appleIDConflicts(forEmail: $0.email).isEmpty }.count
+            if count > 0 { chips.append(("conflict:all", "信息不一致 \(count)")) }
+        }
         if typeFilter != .appleID {
             for p in providers {
                 chips.append(("provider:\(p)", p))
@@ -149,6 +153,8 @@ struct VaultListView: View {
                         case "tier": if r.type != .email || r.membershipTier.rawValue != parts[1] { return false }
                         case "method": if r.type != .email || r.subscriptionMethod.rawValue != parts[1] { return false }
                         case "offer": if !r.isGoogleEmail || r.offerEligibility.rawValue != parts[1] { return false }
+                        case "conflict":
+                            if r.type != .appleID || store.appleIDConflicts(forEmail: r.email).isEmpty { return false }
                         case "expiring":
                             let st = ExpiryDateHelper.parse(r.dueDateText).status
                             if st != .expired && st != .soon { return false }
@@ -489,6 +495,7 @@ struct VaultListView: View {
             familyUsages: usages,
             emailSubscriptions: emailSubs,
             hideSecrets: store.hideSecrets,
+            hasInfoConflict: record.type == .appleID && !store.appleIDConflicts(forEmail: record.email).isEmpty,
             onTapCard: { selectedRecord = record },
             onTapUsage: { usage in
                 onOpenFamilyGroup(usage.groupID, record.email)
@@ -771,6 +778,7 @@ private struct AccountCardView: View {
     let familyUsages: [FamilyUsageMatch]
     let emailSubscriptions: [EmailAppSubscription]
     let hideSecrets: Bool
+    let hasInfoConflict: Bool
     let onTapCard: () -> Void
     let onTapUsage: (FamilyUsageMatch) -> Void
     let onTapSubscribedApp: (SubscribedApp) -> Void
@@ -822,6 +830,19 @@ private struct AccountCardView: View {
 
                         if record.status != .normal {
                             StatusPill(status: record.status)
+                        }
+
+                        if hasInfoConflict {
+                            Button(action: onTapCard) {
+                                Label("信息不一致", systemImage: "exclamationmark.triangle.fill")
+                                    .font(.caption2.weight(.semibold))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(Color.orange.opacity(0.15))
+                                    .foregroundStyle(.orange)
+                                    .clipShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
                         }
 
                         if record.type == .email {
