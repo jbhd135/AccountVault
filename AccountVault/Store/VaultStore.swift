@@ -24,12 +24,14 @@ final class VaultStore: ObservableObject {
         didSet {
             recordEmailIndexCache = nil
             emailAppSubIndexCache = nil
+            appleIDConflictCache = nil
         }
     }
     @Published var familyGroups: [FamilyGroup] = [] {
         didSet {
             familyUsageIndexCache = nil
             emailAppSubIndexCache = nil
+            appleIDConflictCache = nil
         }
     }
     @Published var settings: VaultSettings = VaultSettings()
@@ -72,6 +74,9 @@ final class VaultStore: ObservableObject {
     private var recordEmailIndexCache: [String: AccountRecord]?
     private var familyUsageIndexCache: [String: [FamilyUsageMatch]]?
     private var emailAppSubIndexCache: [String: [EmailAppSubscription]]?
+    private var appleIDConflictCache: [String: [AppleIDConflict]]?
+    /// 上次同步 Apple ID 信息后的数据，用来判断这次改了哪些字段
+    private var appleSyncBaseline: (records: [AccountRecord], groups: [FamilyGroup]) = ([], [])
     #if targetEnvironment(macCatalyst)
     private var macIsAway = false
     #endif
@@ -86,6 +91,7 @@ final class VaultStore: ObservableObject {
         self.hideSecrets = db.settings.hideSecretsByDefault
         self.isLocked = db.settings.faceIDEnabled
         self.boundSyncFileName = resolveBoundFileDisplayName()
+        self.appleSyncBaseline = (records, familyGroups)
 
         if let stored = cloudService.loadStoredCredentials() {
             self.cloudSession = stored.session
@@ -464,6 +470,8 @@ final class VaultStore: ObservableObject {
         self.familyGroups = db.familyGroups
         self.deletedRecordIDs = db.deletedRecordIDs
         self.deletedFamilyGroupIDs = db.deletedFamilyGroupIDs
+        // 云端合并来的改动在原设备上已同步过，不当作本机修改再传播
+        self.appleSyncBaseline = (records, familyGroups)
     }
 
     func currentDatabaseSnapshot() -> VaultDatabase {
@@ -569,6 +577,7 @@ final class VaultStore: ObservableObject {
         for g in familyGroups {
             syncFamilyAccountsIntoVault(g, now: now)
         }
+        syncAppleIDCopies()
 
         if records != beforeRecords || familyGroups != beforeGroups {
             persist()
@@ -916,7 +925,61 @@ final class VaultStore: ObservableObject {
 
     // MARK: - Persistence & Auto Sync
 
+    /// 同一个 Apple ID 在账号库和各家庭组里各有一份，把这次改动的字段带到其余各份
+    @discardableResult
+    private func syncAppleIDCopies() -> AppleIDSync.Result {
+        var r = records
+        var g = familyGroups
+        let result = AppleIDSync.propagate(
+            records: &r, groups: &g,
+            previousRecords: appleSyncBaseline.records, previousGroups: appleSyncBaseline.groups
+        )
+        if !result.changedRecordIDs.isEmpty { records = r }
+        if !result.changedGroupIDs.isEmpty { familyGroups = g }
+        appleSyncBaseline = (records, familyGroups)
+        return result
+    }
+
+    /// 账号库与家庭组里填写不一致的 Apple ID 字段
+    func appleIDConflicts(forEmail email: String) -> [AppleIDConflict] {
+        if appleIDConflictCache == nil {
+            appleIDConflictCache = AppleIDSync.conflicts(records: records, groups: familyGroups)
+        }
+        return appleIDConflictCache?[FamilyHierarchyIndex.normalizedEmailKey(email)] ?? []
+    }
+
+    func resolveAppleIDConflict(_ field: AppleIDSyncField, using option: AppleIDConflict.Option) {
+        let before = (records, familyGroups)
+        var r = records
+        var g = familyGroups
+        AppleIDSync.resolve(field: field, sourceID: option.id, records: &r, groups: &g)
+        records = r
+        familyGroups = g
+        appleSyncBaseline = (records, familyGroups)
+        persist()
+        let touched = (Set(r.map(\.id)).filter { id in before.0.first { $0.id == id } != r.first { $0.id == id } },
+                       Set(g.map(\.id)).filter { id in before.1.first { $0.id == id } != g.first { $0.id == id } })
+        showToast("\(field.rawValue)已统一", action: ToastAction(title: "撤销") { [weak self] in
+            guard let self else { return }
+            let now = Date()
+            for old in before.0 where touched.0.contains(old.id) {
+                guard let i = self.records.firstIndex(where: { $0.id == old.id }) else { continue }
+                self.records[i] = old
+                self.records[i].updatedAt = now
+            }
+            for old in before.1 where touched.1.contains(old.id) {
+                guard let i = self.familyGroups.firstIndex(where: { $0.id == old.id }) else { continue }
+                self.familyGroups[i] = old
+                self.familyGroups[i].updatedAt = now
+            }
+            self.appleSyncBaseline = (self.records, self.familyGroups)
+            self.persist()
+            self.showToast("已撤销")
+        })
+    }
+
     func persist(triggerCloudSync: Bool = true) {
+        syncAppleIDCopies()
         let db = currentDatabaseSnapshot()
         storage.saveDatabase(db)
         if triggerCloudSync {
@@ -995,7 +1058,8 @@ final class VaultStore: ObservableObject {
         deletedRecordIDs.removeValue(forKey: clean.id.uuidString)
         if let idx = records.firstIndex(where: { $0.id == clean.id }) {
             records[idx] = clean
-            showToast("已保存修改")
+            let synced = syncAppleIDCopies().changedGroupIDs.count
+            showToast(synced > 0 ? "已保存，并同步到 \(synced) 个家庭组" : "已保存修改")
         } else {
             records.insert(clean, at: 0)
             showToast("已新建账号")
@@ -1146,6 +1210,13 @@ final class VaultStore: ObservableObject {
                         if clean.offerEligibility == .unset { clean.offerEligibility = records[existingIdx].offerEligibility }
                     }
                     if clean.type == .appleID {
+                        // 导入内容里没写的字段保留原值，否则空白会被当成清除并同步到家庭组
+                        if clean.password.isEmpty { clean.password = records[existingIdx].password }
+                        if clean.birthday.isEmpty { clean.birthday = records[existingIdx].birthday }
+                        if clean.region.isEmpty { clean.region = records[existingIdx].region }
+                        if clean.securityQuestions.allSatisfy({ $0.answer.isEmpty }) {
+                            clean.securityQuestions = records[existingIdx].securityQuestions
+                        }
                         if clean.appleRenewalDate.isEmpty {
                             clean.appleRenewalDate = records[existingIdx].appleRenewalDate
                         }
@@ -1211,7 +1282,12 @@ final class VaultStore: ObservableObject {
             familyGroups[idx] = clean
             addedToVault = syncFamilyAccountsIntoVault(clean, now: clean.updatedAt)
             if clean.renewalDate != previousRenewal { syncGroupRenewalToVault(groupIndex: idx, now: clean.updatedAt) }
-            showToast(addedToVault > 0 ? "已更新家庭组，并加入账号库 \(addedToVault) 个" : "已更新家庭组")
+            let synced = syncAppleIDCopies()
+            if addedToVault > 0 {
+                showToast("已更新家庭组，并加入账号库 \(addedToVault) 个")
+            } else {
+                showToast(synced.isEmpty ? "已更新家庭组" : "已更新家庭组，Apple ID 信息已同步")
+            }
         } else {
             familyGroups.insert(clean, at: 0)
             addedToVault = syncFamilyAccountsIntoVault(clean, now: clean.updatedAt)
@@ -1733,6 +1809,13 @@ final class VaultStore: ObservableObject {
                 && $0.masterAccount.email.lowercased() == g.masterAccount.email.lowercased()
             }) {
                 g.id = familyGroups[existingIdx].id
+                let oldApple = familyGroups[existingIdx].appleID
+                if g.appleID.password.isEmpty { g.appleID.password = oldApple.password }
+                if g.appleID.birthday.isEmpty { g.appleID.birthday = oldApple.birthday }
+                if g.appleID.region.isEmpty { g.appleID.region = oldApple.region }
+                if g.appleID.securityQuestions.allSatisfy({ $0.answer.isEmpty }) {
+                    g.appleID.securityQuestions = oldApple.securityQuestions
+                }
                 if g.appleID.cooldownEndAt == nil {
                     g.appleID.cooldownEndAt = familyGroups[existingIdx].appleID.cooldownEndAt
                 }
@@ -1780,6 +1863,7 @@ final class VaultStore: ObservableObject {
             self.familyGroups = incoming.familyGroups
             self.deletedRecordIDs = incoming.deletedRecordIDs
             self.deletedFamilyGroupIDs = incoming.deletedFamilyGroupIDs
+            self.appleSyncBaseline = (records, familyGroups)
             persist()
             showToast("已覆盖恢复：家庭组 \(familyGroups.count) 组 · 账号 \(records.count) 条")
         } else {
@@ -1899,6 +1983,7 @@ final class VaultStore: ObservableObject {
                     for r in records where r.type == .appleID && oldRenewals[r.id].map({ $0 != r.appleRenewalDate }) == true {
                         propagateAppleRenewalToFamily(email: r.email, date: ExpiryDateHelper.normalizedFull(r.appleRenewalDate), now: Date())
                     }
+                    syncAppleIDCopies()
                     let now = Date()
                     for id in outcome.deletedRecordIDs { deletedRecordIDs[id.uuidString] = now }
                     for id in outcome.deletedGroupIDs { deletedFamilyGroupIDs[id.uuidString] = now }

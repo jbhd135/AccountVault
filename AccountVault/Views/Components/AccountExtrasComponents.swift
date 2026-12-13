@@ -553,6 +553,62 @@ struct EmailSalePills: View {
     }
 }
 
+/// 账号库与家庭组里同一 Apple ID 填写不一致时，选择以哪个为准
+struct AppleIDConflictCard: View {
+    @EnvironmentObject private var store: VaultStore
+    let conflicts: [AppleIDConflict]
+
+    private func shown(_ option: AppleIDConflict.Option, _ field: AppleIDSyncField) -> String {
+        let secret = field == .password || field == .securityQuestions
+        return secret && store.hideSecrets ? "••••••••" : option.display
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("账号库与家庭组信息不一致", systemImage: "exclamationmark.triangle.fill")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.orange)
+            Text("选择正确的一个，会写入所有位置。之后任意一处修改都会自动同步。")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+
+            ForEach(conflicts) { conflict in
+                Divider()
+                HStack {
+                    Text(conflict.field.rawValue)
+                        .font(.caption.weight(.semibold))
+                    Spacer()
+                    if store.hideSecrets && (conflict.field == .password || conflict.field == .securityQuestions) {
+                        Button("显示内容") { store.hideSecrets = false }
+                            .font(.caption2)
+                    }
+                }
+                ForEach(conflict.options) { option in
+                    HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(shown(option, conflict.field))
+                                .font(.system(.subheadline, design: .monospaced))
+                            Text(option.sources.joined(separator: "、"))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 4)
+                        Button("用这个") {
+                            store.resolveAppleIDConflict(conflict.field, using: option)
+                        }
+                        .font(.caption.weight(.semibold))
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .background(Color.orange.opacity(0.1))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+    }
+}
+
 /// 邮箱订阅到期时间编辑器（支持手输、日历挑选与快捷延月）
 struct SubscriptionExpiryEditor: View {
     @Binding var expiry: String

@@ -48,6 +48,8 @@ xcodebuild test -project AccountVault.xcodeproj -scheme AccountVault \
 - `VaultDatabase`（version 2）是持久化 / 备份 / 云同步共用的根结构。
 - **向后兼容是硬性要求**：所有 `Codable` 类型都手写 `init(from:)`，并对每个字段使用 `decodeIfPresent ?? 默认值`（甚至 `try?` 容错），以便旧版数据和未知枚举值都能解码。新增字段必须照此写，并在测试中覆盖（参见 `testLegacyV1DatabaseBackwardCompatibility`、`testLegacyAndUnknownFieldDecoding`）。
 
+同一 Apple ID 在账号库和每个家庭组里各存一份，由 `Core/AppleIDSync.swift` 保持一致：`persist()` 时与 `appleSyncBaseline` 比较，把改动过的字段带到其余各份、互补空白；原本就不一致的不覆盖，在 Apple ID 详情页由用户选择。整体替换数据时（云端合并、恢复备份）要重置该基线。
+
 家庭组里出现的账号会被 `syncFamilyAccountsIntoVault` 自动 upsert 到账号库；到期日 / 订阅 App 等信息在账号库与家庭组之间双向传播（`propagateEmailExpiryToFamilies`、`syncAppLinkToPeerAppleIDs`）。`FamilyHierarchyIndex` 提供「邮箱 → 所属家庭组角色」反查。
 
 ### 三条持久化 / 同步通道（相互独立）
