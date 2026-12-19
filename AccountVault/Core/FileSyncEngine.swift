@@ -61,6 +61,7 @@ enum FileSyncEngine {
             var merged = incoming.sanitized
             let local = outcome.records[idx]
             merged.id = local.id
+            merged.createdAt = local.createdAt
             if !file.hasGoogleColumns, merged.type == .email {
                 // 旧版本写出的表格没有养号 / 优惠资格列，不能当成「被清空」
                 merged.nurtureEndAt = local.nurtureEndAt
@@ -116,6 +117,7 @@ enum FileSyncEngine {
                 var fresh = incoming.sanitized
                 if !hasFileID { fresh.id = UUID() }
                 fresh.updatedAt = now
+                fresh.createdAt = now
                 outcome.records.insert(fresh, at: 0)
                 recordIndex = [:]
                 for (i, r) in outcome.records.enumerated() { recordIndex[r.id] = i }

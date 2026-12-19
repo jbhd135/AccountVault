@@ -553,14 +553,13 @@ struct EmailSalePills: View {
     }
 }
 
-/// 账号库与家庭组里同一 Apple ID 填写不一致时，选择以哪个为准
-struct AppleIDConflictCard: View {
+/// 账号库与家庭组里同一账号填写不一致时，选择以哪个为准
+struct AccountConflictCard: View {
     @EnvironmentObject private var store: VaultStore
-    let conflicts: [AppleIDConflict]
+    let conflicts: [AccountConflict]
 
-    private func shown(_ option: AppleIDConflict.Option, _ field: AppleIDSyncField) -> String {
-        let secret = field == .password || field == .securityQuestions
-        return secret && store.hideSecrets ? "••••••••" : option.display
+    private func shown(_ option: AccountConflict.Option, _ field: AccountSyncField) -> String {
+        field.isSecret && store.hideSecrets ? "••••••••" : option.display
     }
 
     var body: some View {
@@ -578,7 +577,7 @@ struct AppleIDConflictCard: View {
                     Text(conflict.field.rawValue)
                         .font(.caption.weight(.semibold))
                     Spacer()
-                    if store.hideSecrets && (conflict.field == .password || conflict.field == .securityQuestions) {
+                    if store.hideSecrets && conflict.field.isSecret {
                         Button("显示内容") { store.hideSecrets = false }
                             .font(.caption2)
                     }
@@ -594,7 +593,7 @@ struct AppleIDConflictCard: View {
                         }
                         Spacer(minLength: 4)
                         Button("用这个") {
-                            store.resolveAppleIDConflict(conflict.field, using: option)
+                            store.resolveAccountConflict(conflict.field, using: option)
                         }
                         .font(.caption.weight(.semibold))
                         .buttonStyle(.bordered)
@@ -792,7 +791,7 @@ struct GoogleEmailQuickRow: View {
             withAnimation(.easeInOut(duration: 0.2)) { isExpanded.toggle() }
         } label: {
             TimelineView(.periodic(from: .now, by: 1.0)) { context in
-                let info = Cooldown72hHelper.evaluate(endAt: record.nurtureEndAt, now: context.date)
+                let info = Cooldown72hHelper.evaluate(endAt: record.nurtureEndAt, now: context.date, showDays: true)
                 let tint: Color = info.state == .counting ? .orange : (info.state == .ready ? .green : .accentColor)
                 HStack(spacing: 3) {
                     Image(systemName: info.state == .ready ? "checkmark.circle.fill" : "timer")
@@ -819,7 +818,7 @@ struct GoogleEmailQuickRow: View {
     private func nurtureTitle(_ info: Cooldown72hInfo, device: NurtureDevice?) -> String {
         let status: String
         switch info.state {
-        case .idle: status = "72h 养号"
+        case .idle: status = "7 天养号"
         case .counting: status = "养号 \(info.countdownText)"
         case .ready: status = "养号完成"
         }
@@ -827,7 +826,7 @@ struct GoogleEmailQuickRow: View {
     }
 }
 
-/// 谷歌邮箱养号区：72h 倒计时 + 设备单选 + 养号 App（默认跟随订阅 App）
+/// 谷歌邮箱养号区：7 天倒计时 + 设备单选 + 养号 App（默认跟随订阅 App）
 struct NurtureSection: View {
     @EnvironmentObject private var store: VaultStore
     let record: AccountRecord

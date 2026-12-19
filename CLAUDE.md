@@ -42,13 +42,15 @@ xcodebuild test -project AccountVault.xcodeproj -scheme AccountVault \
 
 ### 数据模型：`Models/AccountModels.swift`
 - `AccountRecord`：邮箱账号或 Apple ID（`AccountType`）。Apple ID 不含 2FA；`sanitized` 会清除与类型不符的字段——加载和合并时都会调用。
-- 谷歌邮箱（`isGoogleEmail`）有 72h 养号字段：`nurtureEndAt` / `nurtureDevice` / `nurtureApps`。`nurtureApps` 为空表示实时跟随该邮箱关联的订阅 App（`effectiveNurtureApps`），不是「没有」。`offerEligibility` 是订阅优惠资格，`.unset` 与「无优惠资格」含义不同。
+- `createdAt` 是加入账号库的时间（旧数据为 nil），账号库按它倒序排列（`AccountRecord.importOrder`），表格同步与覆盖导入都要保留原值。
+- 谷歌邮箱（`isGoogleEmail`）有 7 天养号字段（`NurtureHelper`；Apple ID 限购仍是 72h 的 `Cooldown72hHelper`），结束时发本地通知：`nurtureEndAt` / `nurtureDevice` / `nurtureApps`。`nurtureApps` 为空表示实时跟随该邮箱关联的订阅 App（`effectiveNurtureApps`），不是「没有」。`offerEligibility` 是订阅优惠资格，`.unset` 与「无优惠资格」含义不同。
 - Apple ID 的续费日是 `appleRenewalDate`（不复用邮箱的 `subscriptionExpiry`）。该 Apple ID 只属于一个家庭组时与 `FamilyGroup.renewalDate` 双向同步，属于多个组时不同步；提醒按「邮箱 + 日期」去重。
 - `FamilyGroup` = `FamilyAppleID`（订阅 Apple ID）+ `FamilyMasterAccount`（会员主号）+ 最多 5 个 `FamilyMember`。
+- 临期提醒的「移出列表」存在 `VaultDatabase.reminderDismissals`（键 = 条目 id + 到期日，到期日变了自动重新出现），随云端同步，合并取较新一次操作；不要放进 `settings`（云端合并只保留本机 settings）。
 - `VaultDatabase`（version 2）是持久化 / 备份 / 云同步共用的根结构。
 - **向后兼容是硬性要求**：所有 `Codable` 类型都手写 `init(from:)`，并对每个字段使用 `decodeIfPresent ?? 默认值`（甚至 `try?` 容错），以便旧版数据和未知枚举值都能解码。新增字段必须照此写，并在测试中覆盖（参见 `testLegacyV1DatabaseBackwardCompatibility`、`testLegacyAndUnknownFieldDecoding`）。
 
-同一 Apple ID 在账号库和每个家庭组里各存一份，由 `Core/AppleIDSync.swift` 保持一致：`persist()` 时与 `appleSyncBaseline` 比较，把改动过的字段带到其余各份、互补空白；原本就不一致的不覆盖，在 Apple ID 详情页由用户选择。整体替换数据时（云端合并、恢复备份）要重置该基线。
+同一账号在账号库和家庭组里各存一份（Apple ID：账号库 + 各组订阅 Apple ID；邮箱：账号库 + 各组母号 / 子号），由 `Core/AccountCopySync.swift` 保持一致：`persist()` 时与 `copySyncBaseline` 比较，把改动过的字段带到其余各份、互补空白；原本就不一致的不覆盖，在账号详情页由用户选择。整体替换数据时（云端合并、恢复备份）要重置该基线。
 
 家庭组里出现的账号会被 `syncFamilyAccountsIntoVault` 自动 upsert 到账号库；到期日 / 订阅 App 等信息在账号库与家庭组之间双向传播（`propagateEmailExpiryToFamilies`、`syncAppLinkToPeerAppleIDs`）。`FamilyHierarchyIndex` 提供「邮箱 → 所属家庭组角色」反查。
 

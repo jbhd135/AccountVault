@@ -68,6 +68,12 @@ struct ExpiryReminderItem: Identifiable, Hashable {
     /// Apple ID 余额（仅 Apple ID 续费）
     let balanceText: String?
 
+    /// 移除记录的键：同一条目 + 同一到期日。续费后日期变了会重新出现
+    var dismissKey: String {
+        let c = Calendar.current.dateComponents([.year, .month, .day], from: date)
+        return String(format: "%@|%04d-%02d-%02d", id, c.year ?? 0, c.month ?? 0, c.day ?? 0)
+    }
+
     /// 首次推送提醒的日期（到期日往前推 leadDays 天）
     var notifyDate: Date {
         Calendar.current.date(byAdding: .day, value: -leadDays, to: date) ?? date

@@ -331,7 +331,7 @@ struct AccountRecord: Identifiable, Codable, Hashable {
     var subscriptionExpiry: String = ""
     /// Apple ID：已订阅 App 关联的邮箱映射（Key 为 SubscribedApp.rawValue）
     var subscribedAppEmails: [String: String] = [:]
-    /// 谷歌邮箱：72 小时养号结束时间
+    /// 谷歌邮箱：养号结束时间（养号 7 天）
     var nurtureEndAt: Date? = nil
     /// 谷歌邮箱：养号设备
     var nurtureDevice: NurtureDevice? = nil
@@ -341,6 +341,8 @@ struct AccountRecord: Identifiable, Codable, Hashable {
     var offerEligibility: EmailOfferEligibility = .unset
     /// Apple ID：下次自动续费日期（格式同 subscriptionExpiry）。只属于一个家庭组时与该组的续费日互相同步
     var appleRenewalDate: String = ""
+    /// 加入账号库（导入 / 新建）的时间；旧版本的数据没有
+    var createdAt: Date? = nil
 
     init(
         id: UUID = UUID(),
@@ -370,7 +372,8 @@ struct AccountRecord: Identifiable, Codable, Hashable {
         nurtureDevice: NurtureDevice? = nil,
         nurtureApps: [SubscribedApp] = [],
         offerEligibility: EmailOfferEligibility = .unset,
-        appleRenewalDate: String = ""
+        appleRenewalDate: String = "",
+        createdAt: Date? = nil
     ) {
         self.id = id
         self.type = type
@@ -401,6 +404,7 @@ struct AccountRecord: Identifiable, Codable, Hashable {
         self.nurtureApps = SubscribedApp.normalized(nurtureApps)
         self.offerEligibility = offerEligibility
         self.appleRenewalDate = appleRenewalDate
+        self.createdAt = createdAt
     }
 
     init(from decoder: Decoder) throws {
@@ -437,6 +441,17 @@ struct AccountRecord: Identifiable, Codable, Hashable {
         self.nurtureApps = SubscribedApp.decodeLenient(try? c.decodeIfPresent([String].self, forKey: .nurtureApps))
         self.offerEligibility = (try? c.decodeIfPresent(String.self, forKey: .offerEligibility)).flatMap { $0 }.map(EmailOfferEligibility.fromString) ?? .unset
         self.appleRenewalDate = (try? c.decodeIfPresent(String.self, forKey: .appleRenewalDate)) ?? ""
+        self.createdAt = (try? c.decodeIfPresent(Date.self, forKey: .createdAt)) ?? nil
+    }
+
+    /// 列表排序：导入时间新的在前；旧数据没有导入时间，排在后面并按修改时间
+    static func importOrder(_ a: AccountRecord, _ b: AccountRecord) -> Bool {
+        switch (a.createdAt, b.createdAt) {
+        case let (x?, y?) where x != y: return x > y
+        case (.some, nil): return true
+        case (nil, .some): return false
+        default: return a.updatedAt > b.updatedAt
+        }
     }
 
     /// 谷歌邮箱才有养号与订阅优惠资格
@@ -959,6 +974,23 @@ struct VaultSettings: Codable, Equatable {
     }
 }
 
+/// 临期提醒的移除记录；恢复时保留记录并标记 hidden = false，多设备合并时取较新的一次操作
+struct ReminderDismissal: Codable, Equatable {
+    var hidden: Bool
+    var at: Date
+
+    init(hidden: Bool, at: Date) {
+        self.hidden = hidden
+        self.at = at
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.hidden = (try? c.decodeIfPresent(Bool.self, forKey: .hidden)) ?? true
+        self.at = (try? c.decodeIfPresent(Date.self, forKey: .at)) ?? Date(timeIntervalSince1970: 0)
+    }
+}
+
 struct VaultDatabase: Codable {
     var version: Int = 2
     var records: [AccountRecord] = []
@@ -968,6 +1000,8 @@ struct VaultDatabase: Codable {
     var deletedRecordIDs: [String: Date] = [:]
     /// Tombstones keyed by family group UUID string for clean multi-device deletion sync.
     var deletedFamilyGroupIDs: [String: Date] = [:]
+    /// 临期提醒里被移除的条目，键见 `ExpiryReminderItem.dismissKey`
+    var reminderDismissals: [String: ReminderDismissal] = [:]
     var modifiedAt: Date = Date()
 
     init(
@@ -977,6 +1011,7 @@ struct VaultDatabase: Codable {
         settings: VaultSettings = VaultSettings(),
         deletedRecordIDs: [String: Date] = [:],
         deletedFamilyGroupIDs: [String: Date] = [:],
+        reminderDismissals: [String: ReminderDismissal] = [:],
         modifiedAt: Date = Date()
     ) {
         self.version = version
@@ -985,6 +1020,7 @@ struct VaultDatabase: Codable {
         self.settings = settings
         self.deletedRecordIDs = deletedRecordIDs
         self.deletedFamilyGroupIDs = deletedFamilyGroupIDs
+        self.reminderDismissals = reminderDismissals
         self.modifiedAt = modifiedAt
     }
 
@@ -996,6 +1032,7 @@ struct VaultDatabase: Codable {
         self.settings = try c.decodeIfPresent(VaultSettings.self, forKey: .settings) ?? VaultSettings()
         self.deletedRecordIDs = try c.decodeIfPresent([String: Date].self, forKey: .deletedRecordIDs) ?? [:]
         self.deletedFamilyGroupIDs = try c.decodeIfPresent([String: Date].self, forKey: .deletedFamilyGroupIDs) ?? [:]
+        self.reminderDismissals = (try? c.decodeIfPresent([String: ReminderDismissal].self, forKey: .reminderDismissals)) ?? [:]
         self.modifiedAt = try c.decodeIfPresent(Date.self, forKey: .modifiedAt) ?? Date()
     }
 }

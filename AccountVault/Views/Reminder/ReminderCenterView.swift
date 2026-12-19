@@ -19,6 +19,7 @@ struct ReminderCenterView: View {
 
     @State private var filter: ReminderFilter = .all
     @State private var showLater = false
+    @State private var showHidden = false
     @State private var showingSettings = false
     @State private var authStatus: UNAuthorizationStatus = .notDetermined
 
@@ -33,7 +34,7 @@ struct ReminderCenterView: View {
 
     var body: some View {
         NavigationStack {
-            ScrollView {
+            TopScrollView {
                 let items = filteredItems
                 let grouped = Dictionary(grouping: items, by: \.bucket)
 
@@ -81,6 +82,10 @@ struct ReminderCenterView: View {
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
+
+                hiddenSection
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 20)
             }
             .background(Color(.systemGroupedBackground))
             .navigationTitle("临期提醒")
@@ -102,6 +107,64 @@ struct ReminderCenterView: View {
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active {
                     Task { await refreshAuthStatus() }
+                }
+            }
+        }
+    }
+
+    // MARK: - 已移除
+
+    @ViewBuilder
+    private var hiddenSection: some View {
+        let hidden = store.hiddenReminderItems
+        if !hidden.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                Button {
+                    withAnimation(.snappy(duration: 0.2)) { showHidden.toggle() }
+                } label: {
+                    HStack {
+                        Text("已移出列表（\(hidden.count)）")
+                            .font(.caption.weight(.semibold))
+                        Spacer()
+                        Image(systemName: showHidden ? "chevron.up" : "chevron.down")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 4)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if showHidden {
+                    Text("不会再显示和推送通知。续费后到期日变了，会自动回到列表。")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                        .padding(.horizontal, 4)
+                    VStack(spacing: 0) {
+                        ForEach(Array(hidden.enumerated()), id: \.element.id) { idx, item in
+                            HStack(spacing: 10) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(item.email)
+                                        .font(.system(.caption, design: .monospaced))
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    Text("\(item.kind.label) · \(ExpiryDateHelper.formatPickerDate(item.date)) · \(item.statusText)")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Button("恢复") { store.setReminderHidden(item, hidden: false) }
+                                    .font(.caption2.weight(.semibold))
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            if idx < hidden.count - 1 { Divider().padding(.leading, 12) }
+                        }
+                    }
+                    .background(Color(.secondarySystemGroupedBackground))
+                    .clipShape(RoundedRectangle(cornerRadius: 14))
                 }
             }
         }
@@ -325,6 +388,22 @@ struct ReminderCenterView: View {
                 .tint(item.needsAction ? .orange : .accentColor)
                 .controlSize(.mini)
 
+                HStack(spacing: 6) {
+                Button {
+                    store.setReminderHidden(item, hidden: true)
+                } label: {
+                    Image(systemName: "eye.slash")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 5)
+                        .background(Color(.tertiarySystemFill))
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("移出列表")
+                .help("客户不再续费：移出列表，不再提醒")
+
                 Menu {
                     Button {
                         store.renewReminderItem(item, months: 3)
@@ -335,6 +414,12 @@ struct ReminderCenterView: View {
                         store.renewReminderItem(item, months: 12)
                     } label: {
                         Label("续期 +1 年", systemImage: "calendar.badge.plus")
+                    }
+                    Divider()
+                    Button(role: .destructive) {
+                        store.setReminderHidden(item, hidden: true)
+                    } label: {
+                        Label("不再续费，移出列表", systemImage: "eye.slash")
                     }
                     Divider()
                     Button {
@@ -357,6 +442,7 @@ struct ReminderCenterView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 6))
                 }
                 .macInlineMenu()
+                }
             }
         }
         .padding(.horizontal, 10)

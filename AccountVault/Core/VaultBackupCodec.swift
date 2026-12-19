@@ -250,6 +250,13 @@ enum VaultMergeEngine {
             return a.id.uuidString < b.id.uuidString
         }
 
+        var dismissals = local.reminderDismissals
+        for (k, d) in remote.reminderDismissals where (dismissals[k]?.at ?? .distantPast) < d.at {
+            dismissals[k] = d
+        }
+        // 一年前的操作对应的到期日早已过去，不再保留
+        dismissals = dismissals.filter { $0.value.at >= now.addingTimeInterval(-365 * 24 * 3600) }
+
         return VaultDatabase(
             version: 2,
             records: sortedRecords,
@@ -257,6 +264,7 @@ enum VaultMergeEngine {
             settings: local.settings,
             deletedRecordIDs: mergedDeletedRecords,
             deletedFamilyGroupIDs: mergedDeletedGroups,
+            reminderDismissals: dismissals,
             modifiedAt: max(local.modifiedAt, remote.modifiedAt)
         )
     }

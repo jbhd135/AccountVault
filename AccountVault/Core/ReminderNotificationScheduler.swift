@@ -1,9 +1,18 @@
 import Foundation
 import UserNotifications
 
+/// 正在养号的谷歌邮箱，结束时发通知
+struct NurtureNotice: Equatable {
+    let recordID: UUID
+    let email: String
+    let device: String?
+    let endAt: Date
+}
+
 /// 临期提醒的本地系统通知调度（纯本地，不依赖服务器）
 enum ReminderNotificationScheduler {
     static let identifierPrefix = "av.renewal.digest."
+    static let nurturePrefix = "av.nurture.done."
 
     static func authorizationStatus() async -> UNAuthorizationStatus {
         await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
@@ -19,11 +28,11 @@ enum ReminderNotificationScheduler {
     }
 
     /// 重新排程全部每日摘要通知，并刷新 App 图标角标
-    static func reschedule(items: [ExpiryReminderItem], settings: VaultSettings, now: Date = Date()) async {
+    static func reschedule(items: [ExpiryReminderItem], nurtures: [NurtureNotice] = [], settings: VaultSettings, now: Date = Date()) async {
         let center = UNUserNotificationCenter.current()
 
         let pending = await center.pendingNotificationRequests()
-        let ours = pending.map(\.identifier).filter { $0.hasPrefix(identifierPrefix) }
+        let ours = pending.map(\.identifier).filter { $0.hasPrefix(identifierPrefix) || $0.hasPrefix(nurturePrefix) }
         if !ours.isEmpty {
             center.removePendingNotificationRequests(withIdentifiers: ours)
         }
@@ -35,6 +44,16 @@ enum ReminderNotificationScheduler {
         guard authorized else { return }
         try? await center.setBadgeCount(settings.remindersEnabled ? actionCount : 0)
         guard settings.remindersEnabled else { return }
+
+        for n in nurtures where n.endAt > now {
+            let content = UNMutableNotificationContent()
+            content.title = "养号完成"
+            content.body = "\(n.email) 已养满 7 天" + (n.device.map { "（\($0)）" } ?? "") + "，可以开始使用了"
+            content.sound = .default
+            content.threadIdentifier = "nurture"
+            let trigger = UNTimeIntervalNotificationTrigger(timeInterval: max(1, n.endAt.timeIntervalSince(now)), repeats: false)
+            try? await center.add(UNNotificationRequest(identifier: nurturePrefix + n.recordID.uuidString, content: content, trigger: trigger))
+        }
 
         let calendar = Calendar.current
         let digests = ExpiryReminderEngine.dailyDigests(items: items, now: now)

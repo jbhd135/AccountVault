@@ -273,14 +273,19 @@ struct Cooldown72hWording {
     let countingSuffix: String
     let readyTitle: String
     let readySuffix: String
+    var resetTitle = "重置72h"
+    /// 倒计时显示天数（养号 7 天）
+    var showDays = false
+    var adjustSteps = [-12, -1, 1, 12]
 
     static let purchase = Cooldown72hWording(
         idleTitle: "开启 72h 限购倒计时", countingPrefix: "限购倒计时", countingSuffix: "开放购买",
         readyTitle: "72h 已开放 · 可购买", readySuffix: "解锁"
     )
     static let nurture = Cooldown72hWording(
-        idleTitle: "开启 72h 养号倒计时", countingPrefix: "养号倒计时", countingSuffix: "养号完成",
-        readyTitle: "72h 养号已完成", readySuffix: "完成"
+        idleTitle: "开启 7 天养号倒计时", countingPrefix: "养号", countingSuffix: "养号完成",
+        readyTitle: "7 天养号已完成", readySuffix: "完成",
+        resetTitle: "重新养号", showDays: true, adjustSteps: [-24, -1, 1, 24]
     )
 }
 
@@ -296,7 +301,7 @@ struct AppleCooldown72hBar: View {
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1.0)) { context in
-            let info = Cooldown72hHelper.evaluate(endAt: endAt, now: context.date)
+            let info = Cooldown72hHelper.evaluate(endAt: endAt, now: context.date, showDays: wording.showDays)
             switch info.state {
             case .idle:
                 if hideWhenIdle {
@@ -380,7 +385,7 @@ struct AppleCooldown72hBar: View {
                         if onAdjust != nil {
                             adjustToggle(tint: .green)
                         }
-                        Button("重置72h", action: onStartOrReset)
+                        Button(wording.resetTitle, action: onStartOrReset)
                             .font(.caption2.weight(.semibold))
                             .padding(.horizontal, 8)
                             .padding(.vertical, 4)
@@ -436,8 +441,9 @@ struct AppleCooldown72hBar: View {
 
     private func adjustRow(tint: Color, onAdjust: @escaping (Int) -> Void) -> some View {
         HStack(spacing: 6) {
-            ForEach([-12, -1, 1, 12], id: \.self) { hours in
-                let title = hours > 0 ? "+\(hours)h" : "\(hours)h"
+            ForEach(wording.adjustSteps, id: \.self) { hours in
+                let step = abs(hours) % 24 == 0 ? "\(abs(hours) / 24)天" : "\(abs(hours))h"
+                let title = (hours > 0 ? "+" : "-") + step
                 Button(title) {
                     onAdjust(hours)
                 }
@@ -451,6 +457,78 @@ struct AppleCooldown72hBar: View {
             }
         }
         .transition(.opacity.combined(with: .move(edge: .top)))
+    }
+}
+
+// MARK: - 回到顶部
+
+private struct ScrollToTopSignalKey: EnvironmentKey {
+    static let defaultValue = 0
+}
+
+extension EnvironmentValues {
+    /// 再点一次当前底部标签时加 1，所在页面的 `TopScrollView` 会滚回顶部
+    var scrollToTopSignal: Int {
+        get { self[ScrollToTopSignalKey.self] }
+        set { self[ScrollToTopSignalKey.self] = newValue }
+    }
+}
+
+private struct TopOffsetKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+}
+
+/// 可回到顶部的纵向滚动区：再点底部标签，或点下滑后出现的「↑」按钮
+struct TopScrollView<Content: View>: View {
+    @Environment(\.scrollToTopSignal) private var signal
+    @ViewBuilder let content: () -> Content
+    @State private var showButton = false
+    private let topID = "__scroll_top__"
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(spacing: 0) {
+                    Color.clear
+                        .frame(height: 0)
+                        .id(topID)
+                        .background(GeometryReader { g in
+                            Color.clear.preference(key: TopOffsetKey.self, value: g.frame(in: .named(topID)).minY)
+                        })
+                    content()
+                }
+            }
+            .coordinateSpace(name: topID)
+            .onPreferenceChange(TopOffsetKey.self) { offset in
+                let show = offset < -600
+                if show != showButton {
+                    withAnimation(.easeInOut(duration: 0.2)) { showButton = show }
+                }
+            }
+            .onChange(of: signal) { _, _ in
+                withAnimation(.easeInOut(duration: 0.3)) { proxy.scrollTo(topID, anchor: .top) }
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if showButton {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.3)) { proxy.scrollTo(topID, anchor: .top) }
+                    } label: {
+                        Image(systemName: "arrow.up")
+                            .font(.headline.weight(.semibold))
+                            .frame(width: 44, height: 44)
+                            .background(.regularMaterial, in: Circle())
+                            .overlay(Circle().stroke(Color(.separator).opacity(0.4), lineWidth: 0.5))
+                            .shadow(color: .black.opacity(0.15), radius: 6, y: 2)
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.trailing, 16)
+                    .padding(.bottom, 16)
+                    .transition(.scale.combined(with: .opacity))
+                    .accessibilityLabel("回到顶部")
+                }
+            }
+        }
     }
 }
 
