@@ -99,9 +99,14 @@ struct VaultListView: View {
         }) {
             chips.append(("expiring:all", "即将到期"))
         }
-        if typeFilter != .email {
-            let count = store.records.filter { $0.type == .appleID && !store.appleIDConflicts(forEmail: $0.email).isEmpty }.count
-            if count > 0 { chips.append(("conflict:all", "信息不一致 \(count)")) }
+        let conflictCount = store.records.filter { r in
+            if typeFilter == .appleID && r.type != .appleID { return false }
+            if typeFilter == .email && r.type != .email { return false }
+            return !store.accountConflicts(for: r).isEmpty
+        }.count
+        // 处理完最后一个时保留筛选项，避免列表停在空白页却找不到取消的按钮
+        if conflictCount > 0 || subFilter == "conflict:all" {
+            chips.append(("conflict:all", conflictCount > 0 ? "信息不一致 \(conflictCount)" : "信息不一致（已处理完）"))
         }
         if typeFilter != .appleID {
             for p in providers {
@@ -154,7 +159,7 @@ struct VaultListView: View {
                         case "method": if r.type != .email || r.subscriptionMethod.rawValue != parts[1] { return false }
                         case "offer": if !r.isGoogleEmail || r.offerEligibility.rawValue != parts[1] { return false }
                         case "conflict":
-                            if r.type != .appleID || store.appleIDConflicts(forEmail: r.email).isEmpty { return false }
+                            if store.accountConflicts(for: r).isEmpty { return false }
                         case "expiring":
                             let st = ExpiryDateHelper.parse(r.dueDateText).status
                             if st != .expired && st != .soon { return false }
@@ -173,7 +178,7 @@ struct VaultListView: View {
             }
             .sorted { a, b in
                 if a.pinned != b.pinned { return a.pinned && !b.pinned }
-                return a.updatedAt > b.updatedAt
+                return AccountRecord.importOrder(a, b)
             }
     }
 
@@ -201,7 +206,7 @@ struct VaultListView: View {
             .sorted { a, b in
                 if a.pinned != b.pinned { return a.pinned && !b.pinned }
                 if a.type != b.type { return a.type == .appleID }
-                return a.updatedAt > b.updatedAt
+                return AccountRecord.importOrder(a, b)
             }
     }
 
@@ -228,7 +233,7 @@ struct VaultListView: View {
 
     var body: some View {
         NavigationStack {
-            ScrollView {
+            TopScrollView {
                 LazyVStack(spacing: 12) {
                     modeToggleHeader
 
@@ -495,7 +500,7 @@ struct VaultListView: View {
             familyUsages: usages,
             emailSubscriptions: emailSubs,
             hideSecrets: store.hideSecrets,
-            hasInfoConflict: record.type == .appleID && !store.appleIDConflicts(forEmail: record.email).isEmpty,
+            hasInfoConflict: !store.accountConflicts(for: record).isEmpty,
             onTapCard: { selectedRecord = record },
             onTapUsage: { usage in
                 onOpenFamilyGroup(usage.groupID, record.email)
@@ -801,6 +806,14 @@ private struct AccountCardView: View {
         return hideSecrets ? "••••••••" : s
     }
 
+    static func importTimeText(_ date: Date) -> String {
+        let cal = Calendar.current
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "zh_CN")
+        df.dateFormat = cal.isDate(date, equalTo: Date(), toGranularity: .year) ? "MM/dd HH:mm" : "yyyy/MM/dd HH:mm"
+        return df.string(from: date)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
             // Decluttered Top Row: Type Pill + Non-Normal Status + Pin + More Menu
@@ -936,6 +949,13 @@ private struct AccountCardView: View {
                         Spacer()
                         RenewableExpiryBadge(raw: record.appleRenewalDate, onRenew: onRenew)
                     }
+                }
+
+                if let createdAt = record.createdAt {
+                    Label("导入于 \(Self.importTimeText(createdAt))", systemImage: "square.and.arrow.down")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                        .labelStyle(.titleAndIcon)
                 }
 
                 if record.type == .email && !record.effectiveRecoveryEmail.isEmpty {

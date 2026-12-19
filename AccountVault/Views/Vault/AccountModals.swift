@@ -26,10 +26,8 @@ struct AccountDetailSheet: View {
             if let r = record {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
-                        if r.type == .appleID {
-                            let conflicts = store.appleIDConflicts(forEmail: r.email)
-                            if !conflicts.isEmpty { AppleIDConflictCard(conflicts: conflicts) }
-                        }
+                        let conflicts = store.accountConflicts(for: r)
+                        if !conflicts.isEmpty { AccountConflictCard(conflicts: conflicts) }
 
                         detailRow(title: "账号 / 邮箱", display: r.email, copyValue: r.email, copyLabel: "账号邮箱")
                         detailRow(title: "登录密码", display: masked(r.password), copyValue: r.password, copyLabel: "密码")

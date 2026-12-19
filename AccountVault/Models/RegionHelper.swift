@@ -257,6 +257,29 @@ struct Cooldown72hInfo {
     let unlockTimeText: String
 }
 
+/// 谷歌邮箱养号：7 天
+enum NurtureHelper {
+    static let durationSeconds: TimeInterval = 7 * 24 * 3600
+    /// 旧版本按 72 小时养号
+    static let legacyDurationSeconds: TimeInterval = 72 * 3600
+
+    static func newTargetDate(from now: Date = Date()) -> Date {
+        now.addingTimeInterval(durationSeconds)
+    }
+
+    static func adjusted(endAt: Date?, byHours hours: Int, now: Date = Date()) -> Date {
+        Cooldown72hHelper.adjusted(endAt: endAt, byHours: hours, now: now, maxDuration: durationSeconds)
+    }
+
+    /// 旧版本开始、还没结束的 72 小时养号顺延为 7 天。开始时会同时写 updatedAt，
+    /// 所以「结束时间 - 修改时间 ≈ 72 小时」就是没动过的旧养号；顺延后不再满足，重复执行也不会再加
+    static func upgradedLegacyEnd(endAt: Date?, updatedAt: Date, now: Date = Date()) -> Date? {
+        guard let endAt, endAt > now,
+              abs(endAt.timeIntervalSince(updatedAt) - legacyDurationSeconds) < 120 else { return nil }
+        return endAt.addingTimeInterval(durationSeconds - legacyDurationSeconds)
+    }
+}
+
 enum Cooldown72hHelper {
     static let durationSeconds: TimeInterval = 72 * 3600
 
@@ -264,14 +287,15 @@ enum Cooldown72hHelper {
         now.addingTimeInterval(durationSeconds)
     }
 
-    /// 计时中以解锁时间为基准，已开放/未开启以现在为基准；结果最多距现在 72h
-    static func adjusted(endAt: Date?, byHours hours: Int, now: Date = Date()) -> Date {
+    /// 计时中以解锁时间为基准，已开放/未开启以现在为基准；结果最多距现在 maxDuration（默认 72h）
+    static func adjusted(endAt: Date?, byHours hours: Int, now: Date = Date(), maxDuration: TimeInterval = durationSeconds) -> Date {
         let base = max(endAt ?? now, now)
         let target = base.addingTimeInterval(TimeInterval(hours) * 3600)
-        return min(target, now.addingTimeInterval(durationSeconds))
+        return min(target, now.addingTimeInterval(maxDuration))
     }
 
-    static func evaluate(endAt: Date?, now: Date = Date()) -> Cooldown72hInfo {
+    /// showDays：超过 24 小时显示为「6天 23:59:59」（养号用），否则显示总小时数
+    static func evaluate(endAt: Date?, now: Date = Date(), showDays: Bool = false) -> Cooldown72hInfo {
         guard let endAt else {
             return Cooldown72hInfo(state: .idle, remainingSeconds: 0, countdownText: "", unlockTimeText: "")
         }
@@ -298,7 +322,9 @@ enum Cooldown72hHelper {
         let hours = diff / 3600
         let mins = (diff % 3600) / 60
         let secs = diff % 60
-        let formatted = String(format: "%02d:%02d:%02d", hours, mins, secs)
+        let formatted = showDays && hours >= 24
+            ? String(format: "%d天 %02d:%02d:%02d", hours / 24, hours % 24, mins, secs)
+            : String(format: "%02d:%02d:%02d", hours, mins, secs)
         return Cooldown72hInfo(
             state: .counting,
             remainingSeconds: diff,

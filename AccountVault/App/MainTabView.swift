@@ -10,6 +10,18 @@ enum MainTab: Int, Hashable {
 struct MainTabView: View {
     @EnvironmentObject private var store: VaultStore
     @State private var selectedTab: MainTab = .vault
+    /// 再点一次当前标签：对应页面回到顶部
+    @State private var scrollToTopSignals: [MainTab: Int] = [:]
+
+    private var tabSelection: Binding<MainTab> {
+        Binding(
+            get: { selectedTab },
+            set: { tab in
+                if tab == selectedTab { scrollToTopSignals[tab, default: 0] += 1 }
+                selectedTab = tab
+            }
+        )
+    }
     @State private var importSheetMode: ImportTabMode?
     @State private var focusedFamilyGroupID: UUID?
     @State private var focusedFamilyEmail: String?
@@ -17,7 +29,7 @@ struct MainTabView: View {
 
     var body: some View {
         ZStack(alignment: .bottom) {
-            TabView(selection: $selectedTab) {
+            TabView(selection: tabSelection) {
                 VaultListView(
                     externalFocusEmail: $focusedVaultEmail,
                     onOpenFamilyGroup: { groupID, email in
@@ -29,6 +41,7 @@ struct MainTabView: View {
                         importSheetMode = .standard
                     }
                 )
+                .environment(\.scrollToTopSignal, scrollToTopSignals[.vault, default: 0])
                 .tabItem {
                     Label("账号库", systemImage: "person.crop.rectangle.stack.fill")
                 }
@@ -45,6 +58,7 @@ struct MainTabView: View {
                         importSheetMode = .family
                     }
                 )
+                .environment(\.scrollToTopSignal, scrollToTopSignals[.family, default: 0])
                 .tabItem {
                     Label("家庭组", systemImage: "person.3.fill")
                 }
@@ -62,6 +76,7 @@ struct MainTabView: View {
                         selectedTab = .vault
                     }
                 )
+                .environment(\.scrollToTopSignal, scrollToTopSignals[.reminder, default: 0])
                 .tabItem {
                     Label("临期提醒", systemImage: "bell.badge.fill")
                 }

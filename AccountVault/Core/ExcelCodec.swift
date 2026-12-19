@@ -30,7 +30,9 @@ enum ExcelCodec {
         nurtureEndHeader, nurtureDeviceHeader, nurtureAppsHeader, offerHeader, appleRenewalHeader, recordIDHeader
     ]
 
-    static let nurtureEndHeader = "72h养号结束时间"
+    static let nurtureEndHeader = "养号结束时间(7天)"
+    /// 1.5–1.7 版写出的列名
+    static let legacyNurtureEndHeader = "72h养号结束时间"
     static let nurtureDeviceHeader = "养号设备"
     static let nurtureAppsHeader = "养号App(空=跟随订阅)"
     static let offerHeader = "订阅优惠资格"
@@ -519,7 +521,7 @@ enum ExcelCodec {
                 membershipTier: isApple ? .none : EmailMembershipTier.fromString(col(row, "会员类型")),
                 subscriptionExpiry: isApple ? "" : col(row, "订阅到期时间"),
                 subscribedAppEmails: parsedAppsAndEmails.emails,
-                nurtureEndAt: Cooldown72hHelper.parseStorageDate(col(row, nurtureEndHeader)),
+                nurtureEndAt: Cooldown72hHelper.parseStorageDate(col(row, nurtureEndHeader).isEmpty ? col(row, legacyNurtureEndHeader) : col(row, nurtureEndHeader)),
                 nurtureDevice: NurtureDevice.fromString(col(row, nurtureDeviceHeader)),
                 nurtureApps: SubscribedApp.parseList(col(row, nurtureAppsHeader)),
                 offerEligibility: EmailOfferEligibility.fromString(col(row, offerHeader)),

@@ -111,7 +111,7 @@ struct FamilyListView: View {
                 let q = normalizedQuery
                 let expanded = expandedGroupIDs
 
-                ScrollView {
+                TopScrollView {
                     LazyVStack(spacing: 12) {
                         summaryBar
 

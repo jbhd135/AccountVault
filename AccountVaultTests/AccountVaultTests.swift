@@ -1189,7 +1189,7 @@ final class AccountVaultTests: XCTestCase {
         records[0].password = "p2"
         records[0].birthday = ""
         records[0].cooldownEndAt = now.addingTimeInterval(3600)
-        var result = AppleIDSync.propagate(records: &records, groups: &groups, previousRecords: base.0, previousGroups: base.1, now: now)
+        var result = AccountCopySync.propagate(records: &records, groups: &groups, previousRecords: base.0, previousGroups: base.1, now: now)
         XCTAssertEqual(result.changedGroupIDs, [groups[0].id, groups[1].id])
         XCTAssertEqual(groups[0].appleID.password, "p2")
         XCTAssertEqual(groups[1].appleID.password, "p2")
@@ -1204,7 +1204,7 @@ final class AccountVaultTests: XCTestCase {
         groups[1].appleID.notes = "新备注"
         groups[1].appleID.balanceAmount = "50"
         groups[1].appleID.cooldownEndAt = nil
-        AppleIDSync.propagate(records: &records, groups: &groups, previousRecords: before.0, previousGroups: before.1, now: now)
+        AccountCopySync.propagate(records: &records, groups: &groups, previousRecords: before.0, previousGroups: before.1, now: now)
         XCTAssertEqual(records[0].region, "印度")
         XCTAssertEqual(records[0].notes, "新备注")
         XCTAssertEqual(records[0].balanceAmount, "50")
@@ -1213,7 +1213,7 @@ final class AccountVaultTests: XCTestCase {
 
         // 没有改动时不再产生修改
         let settled = (records, groups)
-        result = AppleIDSync.propagate(records: &records, groups: &groups, previousRecords: records, previousGroups: groups, now: now)
+        result = AccountCopySync.propagate(records: &records, groups: &groups, previousRecords: records, previousGroups: groups, now: now)
         XCTAssertTrue(result.isEmpty)
         XCTAssertEqual(records, settled.0)
         XCTAssertEqual(groups, settled.1)
@@ -1228,27 +1228,134 @@ final class AccountVaultTests: XCTestCase {
         // 空白互补，不一致的不擅自覆盖；改别的字段也不影响它
         let before = (records, groups)
         records[0].password = "p2"
-        AppleIDSync.propagate(records: &records, groups: &groups, previousRecords: before.0, previousGroups: before.1)
+        AccountCopySync.propagate(records: &records, groups: &groups, previousRecords: before.0, previousGroups: before.1)
         XCTAssertEqual(records[0].region, "土耳其")
         XCTAssertEqual(groups[1].appleID.password, "p2")
         XCTAssertEqual(records[0].birthday, "1970/10/29")
         XCTAssertEqual(groups[0].appleID.birthday, "1993/03/03")
 
-        let conflicts = AppleIDSync.conflicts(records: records, groups: groups)["a@example.com"] ?? []
+        let conflicts = AccountCopySync.conflicts(records: records, groups: groups)["apple:a@example.com"] ?? []
         XCTAssertEqual(conflicts.map(\.field), [.birthday])
         XCTAssertEqual(conflicts.first?.options.map(\.sources), [["账号库"], ["一", "二"]])
 
-        AppleIDSync.resolve(field: .birthday, sourceID: groups[0].id, records: &records, groups: &groups)
+        AccountCopySync.resolve(field: .birthday, sourceToken: "a:\(groups[0].id.uuidString)", records: &records, groups: &groups)
         XCTAssertEqual(records[0].birthday, "1993/03/03")
-        XCTAssertTrue(AppleIDSync.conflicts(records: records, groups: groups).isEmpty)
+        XCTAssertTrue(AccountCopySync.conflicts(records: records, groups: groups).isEmpty)
 
         // 新建的家庭组内容不同时，不覆盖账号库
         let previous = (records, groups)
         groups.append(appleGroup("新", FamilyAppleID(email: "a@example.com", password: "other")))
-        AppleIDSync.propagate(records: &records, groups: &groups, previousRecords: previous.0, previousGroups: previous.1)
+        AccountCopySync.propagate(records: &records, groups: &groups, previousRecords: previous.0, previousGroups: previous.1)
         XCTAssertEqual(records[0].password, "p2")
         XCTAssertEqual(groups[2].appleID.password, "other")
         XCTAssertEqual(groups[2].appleID.birthday, "1993/03/03")
+    }
+
+    func testEmailCopiesSyncBetweenVaultMastersAndMembers() {
+        let rec = AccountRecord(type: .email, email: "m@example.com", password: "p1", recoveryEmail: "r@example.com", totpSecret: "JBSWY3DPEHPK3PXP")
+        let master = FamilyMasterAccount(email: "M@example.com", password: "p1", totpSecret: "jbsw y3dp ehpk 3pxp", recoveryEmail: "R@example.com")
+        let base = (
+            [rec],
+            [FamilyGroup(name: "一", masterAccount: master),
+             FamilyGroup(name: "二", members: [FamilyMember(email: "m@example.com", password: "p1"), FamilyMember(email: "x@example.com", password: "x")])]
+        )
+        // 写法不同（大小写、2FA 分组）不算不一致
+        XCTAssertTrue(AccountCopySync.conflicts(records: base.0, groups: base.1).isEmpty)
+
+        // 母号改密码和 2FA → 账号库、另一组的子号一起改
+        var records = base.0, groups = base.1
+        groups[0].masterAccount.password = "p2"
+        groups[0].masterAccount.totpSecret = "GEZDGNBVGY3TQOJQ"
+        let result = AccountCopySync.propagate(records: &records, groups: &groups, previousRecords: base.0, previousGroups: base.1)
+        XCTAssertEqual(records[0].password, "p2")
+        XCTAssertEqual(records[0].totpSecret, "GEZDGNBVGY3TQOJQ")
+        XCTAssertEqual(groups[1].members[0].password, "p2")
+        XCTAssertEqual(groups[1].members[1].password, "x")
+        XCTAssertEqual(result.changedGroupIDs, [groups[1].id])
+
+        // 账号库改辅助邮箱 → 母号跟着改；子号没有此字段
+        let before = (records, groups)
+        records[0].recoveryEmail = "new@example.com"
+        AccountCopySync.propagate(records: &records, groups: &groups, previousRecords: before.0, previousGroups: before.1)
+        XCTAssertEqual(groups[0].masterAccount.recoveryEmail, "new@example.com")
+
+        // 已有的不一致：列出来源，选定后统一
+        groups[1].members[0].password = "old"
+        let pre = (records, groups)
+        let conflicts = AccountCopySync.conflicts(records: records, groups: groups)["email:m@example.com"] ?? []
+        XCTAssertEqual(conflicts.map(\.field), [.password])
+        XCTAssertEqual(conflicts.first?.options.map(\.sources), [["账号库", "一 · 母号"], ["二 · 子1"]])
+        AccountCopySync.resolve(field: .password, sourceToken: conflicts[0].options[1].id, records: &records, groups: &groups)
+        XCTAssertEqual(records[0].password, "old")
+        XCTAssertEqual(groups[0].masterAccount.password, "old")
+        XCTAssertNotEqual(groups[0], pre.1[0])
+        XCTAssertTrue(AccountCopySync.conflicts(records: records, groups: groups).isEmpty)
+    }
+
+    func testImportTimeOrderAndPersistence() throws {
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        let legacy = try JSONDecoder().decode(AccountRecord.self, from: Data(#"{"type":"email","email":"old@example.com","password":"p"}"#.utf8))
+        XCTAssertNil(legacy.createdAt)
+        let older = AccountRecord(type: .email, email: "a@example.com", password: "", updatedAt: t0.addingTimeInterval(500), createdAt: t0)
+        let newer = AccountRecord(type: .email, email: "b@example.com", password: "", updatedAt: t0, createdAt: t0.addingTimeInterval(60))
+        let encoder = JSONEncoder()
+        XCTAssertEqual(try JSONDecoder().decode(AccountRecord.self, from: encoder.encode(newer)).createdAt, newer.createdAt)
+        // 导入时间新的在前，与修改时间无关；没有导入时间的旧数据排最后
+        XCTAssertEqual([legacy, older, newer].sorted(by: AccountRecord.importOrder).map(\.email), ["b@example.com", "a@example.com", "old@example.com"])
+
+        // 表格同步改了内容也保留导入时间
+        let baseline = ExcelCodec.syncBaseline(records: [older], familyGroups: [], format: .csv)
+        let edited = csvText([older]).replacingOccurrences(of: "a@example.com,", with: "a@example.com,NewPwd")
+        let outcome = FileSyncEngine.reconcile(
+            localRecords: [older], localGroups: [], deletedRecordTombstones: [], deletedGroupTombstones: [],
+            file: try importCSV(edited), baseline: baseline, fileModifiedAt: t0.addingTimeInterval(9_999)
+        )
+        XCTAssertEqual(outcome.records.first?.password, "NewPwd")
+        XCTAssertEqual(outcome.records.first?.createdAt, t0)
+    }
+
+    func testNurtureLastsSevenDaysAndUpgradesLegacyOnce() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        XCTAssertEqual(NurtureHelper.newTargetDate(from: now), now.addingTimeInterval(7 * 86_400))
+        XCTAssertEqual(NurtureHelper.adjusted(endAt: now.addingTimeInterval(6 * 86_400), byHours: 48, now: now), now.addingTimeInterval(7 * 86_400))
+        XCTAssertEqual(Cooldown72hHelper.evaluate(endAt: now.addingTimeInterval(6 * 86_400 + 3_661), now: now, showDays: true).countdownText, "6天 01:01:01")
+        XCTAssertEqual(Cooldown72hHelper.evaluate(endAt: now.addingTimeInterval(50 * 3_600), now: now).countdownText, "50:00:00")
+
+        // 旧版开始的 72h 养号：还没结束的顺延到 7 天，只顺延一次
+        let started = now.addingTimeInterval(-86_400)
+        let oldEnd = started.addingTimeInterval(72 * 3_600)
+        let upgraded = NurtureHelper.upgradedLegacyEnd(endAt: oldEnd, updatedAt: started, now: now)
+        XCTAssertEqual(upgraded, started.addingTimeInterval(7 * 86_400))
+        XCTAssertNil(NurtureHelper.upgradedLegacyEnd(endAt: upgraded, updatedAt: now, now: now))
+        XCTAssertNil(NurtureHelper.upgradedLegacyEnd(endAt: now.addingTimeInterval(-60), updatedAt: now.addingTimeInterval(-72 * 3_600 - 60), now: now))
+        // 7 天养号刚开始不受影响
+        XCTAssertNil(NurtureHelper.upgradedLegacyEnd(endAt: NurtureHelper.newTargetDate(from: now), updatedAt: now, now: now))
+
+        // 旧表格的「72h养号结束时间」列仍能读取
+        let sheet = "类型,账号邮箱,密码,72h养号结束时间,订阅优惠资格\r\n邮箱,n@gmail.com,p,2027-01-02 03:04:05,\r\n"
+        XCTAssertEqual(try importCSV(sheet).records.first?.nurtureEndAt, Cooldown72hHelper.parseStorageDate("2027-01-02 03:04:05"))
+    }
+
+    func testReminderDismissalKeyAndMerge() {
+        let ref = Calendar.current.date(from: DateComponents(year: 2026, month: 12, day: 7))!
+        let rec = AccountRecord(type: .email, email: "x@example.com", password: "", subscriptionExpiry: "2026/12/08")
+        func item(_ r: AccountRecord) -> ExpiryReminderItem? {
+            ExpiryReminderEngine.buildItems(records: [r], groups: [], appleIDLeadDays: 3, emailLeadDays: 1, now: ref).first
+        }
+        guard let first = item(rec) else { return XCTFail("no item") }
+        var renewed = rec
+        renewed.subscriptionExpiry = "2027/01/08"
+        XCTAssertNotEqual(item(renewed)?.dismissKey, first.dismissKey) // 续费后重新出现
+
+        // 多设备：取较新的一次操作（移除后又恢复）
+        let t = Date(timeIntervalSince1970: 1_800_000_000)
+        let local = VaultDatabase(reminderDismissals: [first.dismissKey: ReminderDismissal(hidden: true, at: t)])
+        let remote = VaultDatabase(reminderDismissals: [first.dismissKey: ReminderDismissal(hidden: false, at: t.addingTimeInterval(60))])
+        XCTAssertEqual(VaultMergeEngine.merge(local: local, remote: remote, now: t).reminderDismissals[first.dismissKey]?.hidden, false)
+        XCTAssertEqual(VaultMergeEngine.merge(local: remote, remote: local, now: t).reminderDismissals[first.dismissKey]?.hidden, false)
+        // 旧版数据没有这个字段
+        let legacy = try? JSONDecoder().decode(VaultDatabase.self, from: Data(#"{"version":2,"records":[]}"#.utf8))
+        XCTAssertEqual(legacy?.reminderDismissals.count, 0)
     }
 
     func testVaultAppleIDRenewalReminder() {
